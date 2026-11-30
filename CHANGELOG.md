@@ -2,6 +2,21 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## 1.2.1 — 2026-11-30
+
+反馈入口补齐：用户不用再翻仓库才能提问题。
+
+### Added
+
+- **README 的 `## Feedback` / `## 反馈`**：安装命令下面直接给出 Issues（bug / 功能）与 Discussions 入口，并说明安全报告走私密通道。
+- **面板页脚**：右下角仪表盘底部新增「反馈 / Report an issue」链接（`client.js`）。
+- **`dsh-task --help`**：末尾补上 Issues 与安全报告地址。
+- **`SECURITY.md`**：写明支持版本、私密报告方式与范围（验收门禁绕过、路径逃逸、跨工作区数据泄漏在范围内）。
+
+### Changed
+
+- Issue 模板的 `config.yml` 继续把用法问题引导到 Discussions；开启 Discussions 后该链接即可用。
+
 ## 1.2.0 — 2026-11-26
 
 发布工程化版本：把「能发」和「发对了」变成 CI 可验证的流程，并让仓库对英文用户可读。

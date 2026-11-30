@@ -301,6 +301,8 @@ window.__ModuleLoader__.load({
           .dts-empty { color:var(--dsw-alias-label-secondary); border:1px dashed var(--dsw-alias-border-l1); border-radius:6px; padding:10px; text-align:center; font-size:11px; }
           .dts-error { color:var(--dsw-alias-state-error-primary); border:1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 35%, transparent); background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, transparent); border-radius:6px; padding:7px; margin-bottom:8px; font-size:11px; white-space:pre-wrap; }
           .dts-muted { color:var(--dsw-alias-label-secondary); }
+          .dts-link { color:inherit; text-decoration:underline; text-underline-offset:2px; }
+          .dts-link:hover { color:var(--dsw-alias-brand-primary); }
           .dts-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background:var(--dsw-alias-bg-layer-2); border-radius:4px; padding:1px 4px; }
           /* 窄屏（< 520px）：中文不破版，徽章换行，指标两列变一列；长英文/路径省略。 */
           @media (max-width: 520px) {
@@ -372,7 +374,10 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'dts-event-task' }, event.task),
                   h('span', { className: 'dts-event-text', title: event.detail }, `${event.event} ${event.detail}`)))) : h('div', { className: 'dts-empty' }, '还没有运行记录。')),
               h('div', { className: 'dts-muted', style: { fontSize: 10, marginTop: 10 } },
-                `workspace: ${state.cwd || '—'}`, h('br'), `更新于 ${clock(state.generatedAt)}，每 5s 自动刷新`))
+                `workspace: ${state.cwd || '—'}`, h('br'), `更新于 ${clock(state.generatedAt)}，每 5s 自动刷新`),
+              h('div', { style: { fontSize: 10, marginTop: 6 } },
+                h('a', { className: 'dts-link', href: 'https://github.com/qiqll/dsh-task-suite/issues/new/choose', target: '_blank', rel: 'noreferrer' },
+                  '反馈 / Report an issue')))
           : null,
         loading && !state ? h('div', { className: 'dts-empty' }, '加载任务池…') : null)
     }

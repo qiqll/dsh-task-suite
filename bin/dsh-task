@@ -60,6 +60,9 @@ const HELP = `dsh-task — DeepSeek Harness 任务池终端命令（对齐 claud
 文件：只读写项目下的 .dsh/tasks/backlog.md 与 dev-progress.md（运行流水追加到 auto/run.log），
       不写 inbox，不复制状态机。新需求请用 DSH 的 task_add 录入。
 
+反馈：https://github.com/qiqll/dsh-task-suite/issues（Bug / 功能建议 / 用法）
+      安全问题请走 https://github.com/qiqll/dsh-task-suite/security/advisories/new
+
 退出码：0 成功 · 1 用法错误 · 2 任务池未初始化 / 目录不存在 · 3 目标不存在、状态不符或任务池为空`
 
 class CliError extends Error {

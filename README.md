@@ -11,7 +11,7 @@
 [![DSH plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-a78bfa)](https://github.com/qiqll/dsh-task-suite)
 [![awesome-dsh-plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
 
-[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.2.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.2.0)
+[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.2.1](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.2.1)
 
 A port of Claude's `task-*` workflow to DeepSeek Harness: a Markdown task pool, a state machine, a lead session that schedules instead of coding, background workers with fresh context, machine acceptance, and a read-only live dashboard.
 
@@ -96,6 +96,16 @@ You can also install from **Settings → Plugins** by searching for `dsh-task-su
 **After the first install you must fully quit and reopen DSH.** The Web client plugin graph is composed at process start; a page refresh does not load the client half of a new plugin. Host tools and the task pool are unaffected. After that, any session works.
 
 For local development, `link:` this directory into the profile's dependencies; disabling/enabling the plugin row hot-reloads the Host side, while client UI changes still need one full restart.
+
+## Feedback
+
+Something broke, or the report contract let a bad change through? Open an [issue](https://github.com/qiqll/dsh-task-suite/issues/new/choose) — the templates ask for the DSH version, the plugin version (`npm ls -g dsh-task-suite` or the profile's `package.json`) and the failing command, which is usually enough to reproduce.
+
+- **Bugs / acceptance bypasses** → [bug report](https://github.com/qiqll/dsh-task-suite/issues/new?template=bug_report.yml)
+- **Feature ideas** → [feature request](https://github.com/qiqll/dsh-task-suite/issues/new?template=feature_request.yml)
+- **Questions, workflows, "here's how I use it"** → [Discussions](https://github.com/qiqll/dsh-task-suite/discussions)
+
+The dashboard footer and `dsh-task --help` both link here, so you do not have to keep the repo tab open. Security reports: please use [private vulnerability reporting](https://github.com/qiqll/dsh-task-suite/security/advisories/new) instead of a public issue.
 
 ## Web dashboard
 

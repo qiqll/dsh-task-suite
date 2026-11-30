@@ -11,7 +11,7 @@
 [![DSH plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-a78bfa)](https://github.com/qiqll/dsh-task-suite)
 [![awesome-dsh-plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
 
-[**介绍页**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [插件市场](https://awesome-dsh-plugin.com) · [Release 1.2.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.2.0)
+[**介绍页**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [插件市场](https://awesome-dsh-plugin.com) · [Release 1.2.1](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.2.1)
 
 把 Claude 的 `task-*` 任务体系移植到 DeepSeek Harness：一份 Markdown 任务池、一套状态机、主会话调度、后台 worker、机器验收，以及一个只读的可视化面板。
 
@@ -96,6 +96,16 @@ dsh plugin --profile desktop add qiqll/dsh-task-suite
 **首次安装后必须完整退出并重新打开 DSH。** Web 客户端插件表在进程启动时组合，只刷新页面不会加载新插件的客户端部分；Host 工具和任务池不受影响。之后进入任意会话即可使用。
 
 本地开发时把本目录 `link:` 到 profile 的依赖里；Host 代码可禁用/启用插件行热重载，客户端 UI 改动仍需重启一次。
+
+## 反馈
+
+跑挂了，或者验收契约没拦住坏改动？直接开 [issue](https://github.com/qiqll/dsh-task-suite/issues/new/choose)。模板会问 DSH 版本、插件版本（`npm ls -g dsh-task-suite` 或 profile 里的 `package.json`）和出错命令，有这三样一般就能复现。
+
+- **Bug / 验收被绕过** → [bug report](https://github.com/qiqll/dsh-task-suite/issues/new?template=bug_report.yml)
+- **功能建议** → [feature request](https://github.com/qiqll/dsh-task-suite/issues/new?template=feature_request.yml)
+- **问题、用法、案例** → [Discussions](https://github.com/qiqll/dsh-task-suite/discussions)
+
+面板页脚和 `dsh-task --help` 都指向这里，不用一直开着仓库页。安全问题请走 [私密漏洞报告](https://github.com/qiqll/dsh-task-suite/security/advisories/new)，不要开公开 issue。
 
 ## Web 任务流水线
 
