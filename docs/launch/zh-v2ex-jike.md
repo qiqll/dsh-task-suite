@@ -50,7 +50,7 @@ dsh plugin --profile desktop add dsh-task-suite
 介绍页：https://qiqll.github.io/dsh-task-suite/?utm_source=v2ex&utm_medium=post
 仓库：https://github.com/qiqll/dsh-task-suite
 
-刚发 1.1.1，star 还是 0，算是冷启动。想先问一句：你更在意「测试有没有被改弱」，还是「改动有没有越界」？评论区聊聊，下个版本优先做哪个。
+刚发 1.2.1，star 还是 1，算是冷启动。想先问一句：你更在意「测试有没有被改弱」，还是「改动有没有越界」？评论区聊聊，下个版本优先做哪个。
 ```
 
 ### 发布备注
@@ -82,7 +82,7 @@ git 不是必需，普通目录走文件快照。不 push，不碰 main。右侧
 
 这个插件自己的开发任务也是这么排的：9 个任务已经归档，打回 0 次。
 
-刚发 1.1.1，star 还是 0。冷启动期，欢迎拍砖。
+刚发 1.2.1，star 还是 1。冷启动期，欢迎拍砖。
 
 已收录进 DSH Go 市场（go.dshtui.com/p/dsh-task-suite）和 awesome-dsh-plugin。
 安装：
@@ -101,7 +101,7 @@ https://qiqll.github.io/dsh-task-suite/?utm_source=jike&utm_medium=post
 
 ## 事实与措辞检查（发前逐条打勾）
 
-- [ ] 版本 `1.1.1`、许可 MIT。
+- [ ] 版本 `1.2.1`、许可 MIT。
 - [ ] 安装命令完整：`dsh plugin --profile desktop add dsh-task-suite`。
 - [ ] 写了面板依赖 `dsh-better-sidebar` 且要完整重启。
 - [ ] 写了 git 可选、普通目录走快照、不 push、不碰 main。

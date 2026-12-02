@@ -86,7 +86,7 @@ Question: which part would make you trust an overnight run — the test audit, t
 
 ## 事实与措辞检查（发前逐条打勾）
 
-- [ ] 版本写的是 `1.1.1`，不是 `latest`。
+- [ ] 版本写的是 `1.2.1`，不是 `latest`。
 - [ ] 安装命令就是 `dsh plugin --profile desktop add dsh-task-suite`（Web 版 `--profile web`）。
 - [ ] 写了「面板依赖 dsh-better-sidebar，装完要完整重启一次」。
 - [ ] 写了「git 可选，普通目录走文件快照」。
