@@ -39,7 +39,7 @@
 3. **待验证到期检查（tick 自动做）**：每次 tick 在合并 inbox 之后、挑任务之前跑一遍，不需要你手动触发。
    - backlog 的 `**待验证超时：** N 天`（缺省 7；`0` 关闭）决定到期默认通过。到期前 1 天写 `超时预告` 并在 `run.log` 记 `VERIFY_DUE`；满 24 小时且交付提交仍在分支上则归档「已完成」，记 `TIMEOUT_PASS`，`dev-progress.md` 的关闭方式写 `超时默认通过（N 天无人打回）`。
    - 交付提交已不在分支 / 已被 revert，或文件快照差异为空 → **不关闭**，挂「待决策」，选项：打回重做 / 取消 / 仍按通过关闭。
-   - `⚠ 高风险区域改动`、`⚠ 测试有改动`、`⚠ 遗留未修 High/Critical`、`默认通过：否` 的任务一律不默认通过；需求方说「别默认通过 / 我要亲自看」时用 `task_answer` 或 inbox decision 记下即可。
+   - `⚠ 高风险区域改动`、`⚠ 测试有改动`、`⚠ 遗留未修 High/Critical`、`⚠ 外部验证`、`默认通过：否` 的任务一律不默认通过；外部验证（证据在本仓库之外）的任务交付后必须请需求方在发布 / 升级后亲自核对；需求方说「别默认通过 / 我要亲自看」时用 `task_answer` 或 inbox decision 记下即可。
    - **先看哪条**：预告列表按「后续迹象」排（纯 git 机械判定）：之后有别的已归档 / 待验证任务改过同批非热点文件，或依赖 / 衍生自它的任务已交付 → `后续迹象：✓ …` 排最后；没有迹象且改动用户可见（UI / CLI / 接口 / 文档）或查不到交付提交 → 排最前。被 ≥4 个任务改过的热点文件、测试、版本号、changelog、lock 不算。只影响顺序，不影响关不关。预告时发**一条**通知（`TASK_NOTIFY` 打开时），先看的列在前。
    - tick 的返回文本里会带本次预告 / 归档 / hold 的任务，照实转告需求方（一句话即可，按返回的顺序）。
 
@@ -61,6 +61,8 @@
 | `review` | worker 派不了 reviewer：你自己审 `start_sha..HEAD`（或再派一个 fresh-context code review）。无 High/Critical/Medium → `task_accept` 同报告 + `review="pass: 已复审，..."`，验收继续。有发现 → 用 `send_message` 发回 `worker-T-0NN`（同一 nonce），让它修完重交报告；重交后仍可带 `review` 验收。 |
 | `fix_test_cmd` | 把 TEST_CMD 不合规原因用 `send_message` 发回同一 worker，让它重给合规命令并重跑。 |
 | `retry_or_stop` | 失败已记录。失败 1 次且任务回到待开始 → tick 会重派（带失败原因）；连续 2 次已自动改「阻塞」→ 报给需求方，不要硬试。 |
+
+**硬超时与看门狗**：单任务超过 `taskStaleMinutes`（默认 180 分钟）判定 stale；看门狗 `IDLE`/`SPIN` 从首次命中起卡满 `watchdogAutoStopMin`（默认 0 = 只建议）时，返回文本会明确写「该自动停」，照它执行并 halt 记断点。
 
 **先分辨是不是基础设施中断**：worker 因 API 错误 / 连接重置 / 限流等平台原因停下、没交报告，不算任务失败——先 `task_audit start_sha=<current.start_sha> task_id=<ID>` 核对提交与遗留文件，再用 `send_message` 让同一个 worker 从断点续做（同一 nonce），每个任务最多续 2 次；第 3 次仍中断才按 FAILED（无报告）`task_accept`。worker 已不可续（会话结束）时直接按 FAILED 处理。
 | `halt` | 验收区间出现非本任务提交，工作区独占被打破：停止派发，把提交列表贴给需求方，等人工。 |

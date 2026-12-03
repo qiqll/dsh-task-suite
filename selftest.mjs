@@ -5,7 +5,7 @@ import assert from 'node:assert'
 import { access } from 'node:fs/promises'
 import { runProcess, gitText, shellQuote } from './lib/util.js'
 import { TaskStore } from './lib/store.js'
-import { addTasks, nextTask, claimTask, buildStatusReport, confirmTask } from './lib/tasks.js'
+import { addTasks, nextTask, claimTask, buildStatusReport, confirmTask, staleMs } from './lib/tasks.js'
 import { acceptReport } from './lib/accept.js'
 import { verifyTests, checkTestWeakening } from './lib/verify.js'
 import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog } from './lib/loop.js'
@@ -18,6 +18,11 @@ import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged } from 
 import { weakeningExplained } from './lib/accept.js'
 import { buildSignalContext, verifySignals } from './lib/signals.js'
 import { notifyTask, composeNotifyMessage, notifySettings } from './lib/notify.js'
+
+async function store_init(dir) {
+  const s = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  return s.init()
+}
 
 async function pathExists(p) { try { await access(p); return true } catch { return false } }
 
@@ -1444,6 +1449,81 @@ async function testDefinitionFreezeFileMode() {
   await rm(dir, { recursive: true, force: true })
 }
 
+
+async function testStaleAndAutoStop() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks', taskStaleMinutes: 120 })
+  await store.init()
+  await commit(dir, 'chore: init')
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '长任务', priority: 'P2', module: 'core', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const config = { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3, taskStaleMinutes: 120, watchdogAutoStopMin: 45, watchdogIdleMin: 30, watchdogSpinMin: 60 }
+  await startLoop({ store, config, max: 5, hours: 8 })
+  await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'auto', dirtyPaths: [] })
+  const now = Date.now()
+  // 硬超时按 taskStaleMinutes 算：121 分钟就 stale，而不是固定 3 小时
+  let cur = await store.readCurrent()
+  await store.writeCurrent({ ...cur, started: now - 121 * 60000 })
+  assert.equal((await currentWork(store)).isStale, true)
+  const tick = await loopTick({ store, config })
+  assert.equal(tick.action, 'stale', JSON.stringify(tick).slice(0, 200))
+  // 看门狗：卡满 watchdogAutoStopMin 给「该自动停」
+  await store.writeCurrent({ ...cur, started: now - 121 * 60000, watchdog: { verdict: 'IDLE', at: now - 50 * 60000, since: now - 50 * 60000 } })
+  const wd = await inspectWatchdog({ store, config, nowMs: now })
+  // 刚写过的 run.log 让输出算新鲜 → SPIN；两种判定都应该在卡满后给「该自动停」。
+  assert.ok(['IDLE', 'SPIN'].includes(wd.verdict), String(wd.verdict))
+  assert.equal(wd.advisory.autoStop, true, JSON.stringify(wd.advisory))
+  assert.equal(wd.advisory.suggestion, '该自动停')
+  assert.match(wd.advisory.text, /该自动停了/)
+  // 未满阈值：只建议 nudge
+  await store.writeCurrent({ ...cur, started: now - 121 * 60000, watchdog: { verdict: 'IDLE', at: now - 10 * 60000, since: now - 10 * 60000 } })
+  const wd2 = await inspectWatchdog({ store, config, nowMs: now })
+  assert.equal(wd2.advisory.autoStop, false)
+  assert.doesNotMatch(wd2.advisory.text, /该自动停了/)
+  assert.match(wd2.advisory.suggestion, /建议/)
+  await rm(dir, { recursive: true, force: true })
+}
+
+async function testExternalVerification() {
+  const dir = await makeRepo()
+  await store_init(dir)
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await commit(dir, 'chore: init')
+  const tools = createTools({ workingDirectory: { ensure: async () => dir } }, { testTimeoutSec: 60 })
+  const add = tools.find(t => t.name === 'task_add')
+  const res = await add.execute({ items: [
+    { title: '改消费端读取', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh', externalCheck: '发布后打开 /settings 看新值；另一个仓库的 pin 也要升' },
+    { title: '只改本仓库', priority: 'P2', module: 'core', acceptance: 'bash tests/run.sh' },
+  ] }, {})
+  assert.equal(res.data.added.length, 2)
+  const data = await store.load()
+  const t = data.backlog.tasks[0]
+  assert.match(t.note, /外部验证：发布后打开 \/settings 看新值，另一个仓库的 pin 也要升/)
+  assert.match(t.note, /默认通过：否/)
+  assert.equal((await store.load()).backlog.tasks[0].priority, 'P1')
+  // hold：不会到期默认通过
+  const st = verifyState(t.note, { timeoutDays: 7 })
+  assert.equal(st.hold, true)
+  // worker prompt 与定义指纹都包含外部验证
+  const claim = await claimTask({ store, backlog: (await store.load()).backlog, task: (await store.load()).backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  assert.match(claim.prompt, /外部验证（本仓库内证明不了，交付后由人核对）：发布后打开/)
+  assert.match(claim.current.definition.externalVerification, /settings/)
+  // 交付：不自动验收、待验证带 ⚠ 外部验证 标记
+  await writeFile(join(dir, 'x.txt'), 'x\n')
+  const sha = await commit(dir, 'feat(core): T-001 ext')
+  const res2 = await acceptReport({ store, config: { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }, reportText: reportBlock({
+    NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: sha,
+    TEST_CMD: 'bash tests/run.sh tests', TEST_RESULT: '—', TEST_CHANGES: '仅新增 1 个用例', GATE: '—',
+    ACCEPTANCE: 'x（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh', DECISION: '—',
+    BLOCKER: '—', DERIVED: '—', BRIEF: 'ok' }) })
+  assert.equal(res2.status, '待验证', JSON.stringify(res2))
+  const after = await store.load()
+  assert.match(after.backlog.tasks.find(x => x.id === 'T-001').note, /⚠ 外部验证：发布后打开/)
+  assert.equal(verifyState(after.backlog.tasks.find(x => x.id === 'T-001').note, { timeoutDays: 7 }).hold, true)
+  await rm(dir, { recursive: true, force: true })
+}
+
 async function main() {  const tests = [
     ['backlog store + add + parse', testBacklogStore],
     ['verify tests + weakening audit', testVerifyAndWeakening],
@@ -1471,6 +1551,8 @@ async function main() {  const tests = [
     ['单任务时间线：已归档任务 / 未知 ID 给范围', testTaskTimeline],
     ['任务定义冻结：挪目标转待决策 / 先改再报失败不再派发 / 重交付不误报 / 旧 current 兼容', testDefinitionFreeze],
     ['任务定义冻结：文件快照模式也能发现', testDefinitionFreezeFileMode],
+    ['硬超时与看门狗自动停：taskStaleMinutes / watchdogAutoStopMin', testStaleAndAutoStop],
+    ['外部验证：录入即 hold、指纹冻结、交付带标记不自动验收', testExternalVerification],
     ['任务定义冻结加固：防篡改 current / 规则 b 字段 / 伪造前导子句 / 反斜杠往返 / halt 恢复 / 删行重建', testDefinitionHardening],
   ]
   for (const [name, fn] of tests) {
