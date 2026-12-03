@@ -215,9 +215,22 @@ async function cmdStatus(store) {
 }
 
 /** 自动循环在跑时，backlog / dev-progress 只由调度员写：终端答复改投 inbox，下次 tick 合并。 */
+// 超过这么久没有任何运行流水、也没有进行中任务，视为循环疑似中断（会话退出没走 stop）。
+const LOOP_STALE_MS = 3 * 60 * 60 * 1000
+
 async function loopRunning(store) {
   const session = await store.readSession()
-  return !!session && session.active !== false
+  if (!session || session.active === false) return false
+  const now = Date.now()
+  const hours = Number(session.hours)
+  if (Number(session.run_started) && Number.isFinite(hours) && hours > 0 && now - Number(session.run_started) > hours * 3600000) return false
+  if (await store.readCurrent()) return true
+  let lastAt = Number(session.run_started) || 0
+  for (const line of await store.logTail(20)) {
+    const at = Date.parse((/^(\d{4}-\d{2}-\d{2}T[\d:.]+Z) \|/.exec(line) || [])[1] || '')
+    if (Number.isFinite(at) && at > lastAt) lastAt = at
+  }
+  return now - lastAt <= LOOP_STALE_MS
 }
 
 async function deliverToInbox(store, ids, body, label) {
@@ -227,6 +240,7 @@ async function deliverToInbox(store, ids, body, label) {
   }
   out('')
   out(`自动循环正在运行：${label}已写进 inbox（${ids.length} 条），调度员下次 tick 时合并，不直接改 backlog。`)
+  out('若循环其实已经停了（会话已退出），在 DSH 里调用 task_loop action=stop 收尾，或 task_merge 立即合并。')
   return 0
 }
 
@@ -335,6 +349,11 @@ async function cmdPass(store, opts) {
     for (const task of pending) {
       if (except.has(task.id)) {
         skipped.push(`- ${task.id} 已由 --except 排除`)
+        continue
+      }
+      // 批量确认不替你关「必须亲自看」的任务：要关就显式写 ID。
+      if (/默认通过：否|⚠\s*遗留未修 High\/Critical/.test(task.note || '')) {
+        skipped.push(`⚠ ${task.id} 标了「需你亲自看」（默认通过：否 / 遗留未修 High/Critical），批量 --pass 不处理；确认看过后用 --pass ${task.id}`)
         continue
       }
       candidates.push(task)
@@ -523,6 +542,23 @@ async function selftest() {
     const inbox = await store.readInbox()
     if (inbox.length !== 2 || !inbox.every(entry => entry.type === 'decision' && entry.ref === 'T-006')) throw new Error(`inbox 投递不对：${JSON.stringify(inbox.map(e => [e.type, e.ref]))}`)
     for (const entry of inbox) await store.archiveInbox(entry)
+    await store.writeSession({ run_started: Date.now(), active: false })
+  })
+
+  await check('批量 --pass 跳过「需你亲自看」；循环 session 过期时直接写', async () => {
+    const seed = await store.load()
+    seed.backlog.tasks.find(task => task.id === 'T-006').note = '验收：x；默认通过：否；⚠ 遗留未修 High/Critical：鉴权绕过（安全 High）'
+    await store.saveBacklog(seed.backlog)
+    let result = await runCli(['--pass'], dir)
+    if (result.code !== 0 || !/需你亲自看/.test(result.stderr)) throw new Error(`批量 --pass 应跳过 hold 任务\n${describe(result)}`)
+    let after = await store.load()
+    if (!after.backlog.tasks.some(task => task.id === 'T-006')) throw new Error('T-006 不应被批量归档')
+    // session 仍是 active，但超出时长预算 → 视为循环已停，直接写
+    await store.writeSession({ run_started: Date.now() - 10 * 3600000, hours: 8, active: true })
+    result = await runCli(['--pass', 'T-006'], dir)
+    if (result.code !== 0 || /已投递/.test(result.stdout)) throw new Error(`过期 session 应直接写\n${describe(result)}`)
+    after = await store.load()
+    if (after.backlog.tasks.some(task => task.id === 'T-006')) throw new Error('显式 --pass T-006 应归档')
     await store.writeSession({ run_started: Date.now(), active: false })
   })
 

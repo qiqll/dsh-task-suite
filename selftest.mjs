@@ -12,7 +12,7 @@ import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requ
 import { currentWork } from './lib/tasks.js'
 import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState } from './lib/verifyflow.js'
 import { createTools } from './lib/tools.js'
-import { isPassAnswer, routeDecision } from './lib/decide.js'
+import { isPassAnswer, isRejectAnswer, routeDecision } from './lib/decide.js'
 import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged } from './lib/verify.js'
 import { weakeningExplained } from './lib/accept.js'
 import { buildSignalContext, verifySignals } from './lib/signals.js'
@@ -992,8 +992,10 @@ async function testRunLogEvents() {
 
 async function testDecisionRouting() {
   // JS 的 \b 接不上中文：「通过」必须按通过处理，不能被当成打回。
-  for (const t of ['通过', '通过，可以合入', '没问题', '确认', 'OK', 'ok 的', 'LGTM', '可以']) assert.ok(isPassAnswer(t), t)
-  for (const t of ['不通过', '打回：文案不对', '通过不了', '选 B', 'okay不行']) assert.ok(!isPassAnswer(t), t)
+  for (const t of ['通过', '通过，可以合入', '通过，没有问题', '没问题', '确认', 'OK', 'LGTM', '可以', '好的 👍']) assert.ok(isPassAnswer(t), t)
+  for (const t of ['不通过', '打回：文案不对', '通过不了', '选 B', 'okay不行', '好的，先别默认通过，我要亲自看',
+    '可以再优化下按钮间距', '确认一下 Safari 下是否正常', 'OK 不过文案要改', '通过了吗？']) assert.ok(!isPassAnswer(t), t)
+  for (const t of ['通过，没有问题', 'lgtm, the failing test is fixed', '无问题']) assert.ok(!isRejectAnswer(t), t)
 
   const dir = await makeRepo()
   const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
@@ -1032,6 +1034,29 @@ async function testDecisionRouting() {
   routed = await routeDecision(store, after.backlog, 'T-001', '打回：漏了一个入口')
   assert.equal(routed.action, 'reopen')
   assert.equal(routed.task.status, '打回')
+  // 重开后的 T-001 改回待验证，继续测待验证分支
+  const b2 = (await store.load()).backlog
+  b2.tasks.find(t => t.id === 'T-001').status = '待验证'
+  await store.saveBacklog(b2)
+  // 待验证：「好的，先别默认通过」→ hold；提问 → 只记备注；选项答复 + 待决策行 → 清行仍待验证
+  let b = (await store.load()).backlog
+  routed = await routeDecision(store, b, 'T-001', '好的，先别默认通过，我要亲自看')
+  assert.equal(routed.action, 'hold')
+  b = (await store.load()).backlog
+  routed = await routeDecision(store, b, 'T-001', '通过了吗？')
+  assert.equal(routed.action, 'note')
+  assert.equal(routed.task.status, '待验证')
+  b = (await store.load()).backlog
+  b.decisions.push({ task: 'T-001', question: '测试改动需确认', options: 'A 认可 / B 打回', since: '2026-12-01' })
+  await store.saveBacklog(b)
+  b = (await store.load()).backlog
+  routed = await routeDecision(store, b, 'T-001', '选 A')
+  assert.equal(routed.action, 'answer')
+  b = (await store.load()).backlog
+  assert.equal(b.tasks.find(t => t.id === 'T-001').status, '待验证')
+  assert.ok(!b.decisions.some(d => d.task === 'T-001'))
+  routed = await routeDecision(store, b, 'T-001', '按钮颜色要改成蓝色')
+  assert.equal(routed.action, 'reject')
   await rm(dir, { recursive: true, force: true })
 }
 
