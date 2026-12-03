@@ -41,6 +41,7 @@
 | 同上 §2 | GitHub Discussions（Show and tell） | 英文 | 197 words | 待发 |
 | [zh-v2ex-jike.md](zh-v2ex-jike.md) | V2EX 分享创造 | 中文 | 340 汉字 | 待发 |
 | 同上 §2 | 即刻短帖 | 中文 | 212 汉字 | 待发 |
+| [zh-longform.md](zh-longform.md) | 掘金 / 知乎 / 博客园 / SegmentFault 长文 | 中文 | 1110 汉字 | 待发 |
 | [newsletters.md](newsletters.md) | 阮一峰《科技爱好者周刊》 | 中文 | 104 汉字（介绍段） | 待投 |
 | 同上 §2 | HelloGitHub 月刊 | 中文 | 91 汉字（描述段） | 待投 |
 | [submit-markets.md](submit-markets.md) | 四个市场/目录的投稿操作单 | 中文 | — | 待投 |
