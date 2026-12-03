@@ -2,9 +2,17 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
-## Unreleased
+## 1.2.2 — 2026-12-03
 
 对照 claude-task 0.3.13 之后的 review 修复（d1b110d）与 0.3.10 / 0.3.12 的功能逐项补齐，并修了几处答复与验收的偏差。
+
+### 升级
+
+```sh
+dsh plugin --profile desktop add dsh-task-suite
+```
+
+升级后完整重启一次 DSH 让面板刷新。行为变化：只新增测试用例的任务现在会正常走到期默认通过；判断不了的答复不再自动打回，只写进备注、保留待验证。
 
 ### Fixed
 
