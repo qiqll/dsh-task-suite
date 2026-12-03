@@ -12,7 +12,7 @@ import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requ
 import { currentWork } from './lib/tasks.js'
 import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState } from './lib/verifyflow.js'
 import { createTools } from './lib/tools.js'
-import { definitionHash, taskDefinition, acceptanceClause } from './lib/tasks.js'
+import { definitionHash, taskDefinition, acceptanceClause, _clearFrozenDefinitions, definitionDrift } from './lib/tasks.js'
 import { isPassAnswer, isRejectAnswer, routeDecision } from './lib/decide.js'
 import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged } from './lib/verify.js'
 import { weakeningExplained } from './lib/accept.js'
@@ -1260,7 +1260,8 @@ async function testDefinitionFreeze() {
   // 1) 派发时冻结：current 记指纹，worker prompt 带指纹
   let claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'auto', dirtyPaths: [] })
   assert.equal(claim.current.definition_hash, definitionHash(taskDefinition(data.backlog.tasks[0])))
-  assert.match(claim.prompt, new RegExp(`任务定义指纹：${claim.current.definition_hash}`))
+  assert.doesNotMatch(claim.prompt, new RegExp(claim.current.definition_hash), 'prompt 不把指纹暴露给 worker')
+  assert.match(claim.prompt, /已在派发时冻结/)
   // worker 把验收标准改窄，只动测试（本来满足自动验收规则 a）
   await narrow('T-001', 'bash tests/run.sh 能跑')
   await writeFile(join(dir, 'tests/test_new.py'), 'def test_new():\n    assert 1\n')
@@ -1303,9 +1304,120 @@ async function testDefinitionFreeze() {
   assert.equal(res.drift, null, JSON.stringify(res.drift))
   assert.equal(res.status, '待验证')
 
-  // 4) 旧版本留下的 current（没有指纹）不做比对
-  const { definitionDrift } = await import('./lib/tasks.js')
+  // 4) 旧版本留下的 current（没有指纹）不做比对；但带 def_v:1 却删掉指纹的算篡改
   assert.equal(definitionDrift({ task: 'T-009' }, { title: 'x', note: '验收：y' }), null)
+  assert.ok(definitionDrift({ task: 'T-009', def_v: 1 }, { title: 'x', note: '验收：y' })?.tampered)
+  await rm(dir, { recursive: true, force: true })
+}
+
+async function testDefinitionHardening() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await commit(dir, 'chore: init')
+  const config = { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3, testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  const done = (id, claim, sha, extra = {}) => reportBlock({
+    NONCE: claim.nonce, RESULT: 'DONE', TASK: id, START_SHA: claim.startSha, COMMITS: sha,
+    TEST_CMD: 'bash tests/run.sh tests', TEST_RESULT: '—', TEST_CHANGES: '仅新增 1 个用例', GATE: '—',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh',
+    DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: 'ok', ...extra,
+  })
+
+  // M1 + M2：验收标准里的「；」合并为逗号；反斜杠多次保存往返不变（不误报 drift）
+  let data = await store.load()
+  addTasks(data.backlog, [
+    { title: '带反斜杠与分号', priority: 'P1', module: 'core', acceptance: 'grep "a\\|b" x；第二段条件' },
+    { title: 'H1 改 current', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh' },
+    { title: 'H2 偷加自动验收', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh' },
+    { title: 'H3 伪造前导子句', priority: 'P2', module: 'core', acceptance: 'bash tests/run.sh', acceptanceAi: true, note: '验收方式：自动' },
+    { title: 'M3 叫停恢复', priority: 'P2', module: 'core', acceptance: 'bash tests/run.sh' },
+    { title: 'M4 删任务行', priority: 'P2', module: 'core', acceptance: 'bash tests/run.sh' },
+  ])
+  await store.saveBacklog(data.backlog)
+  await store.saveBacklog((await store.load()).backlog)
+  data = await store.load()
+  assert.equal(acceptanceClause(data.backlog.tasks[0].note), 'grep "a\\|b" x，第二段条件')
+  let claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  await writeFile(join(dir, 'm1.txt'), 'x\n')
+  let sha = await commit(dir, 'feat(core): T-001 ok')
+  let res = await acceptReport({ store, reportText: done('T-001', claim, sha), config })
+  assert.equal(res.drift, null, '反斜杠往返不应误报 drift')
+
+  // H1：worker 改 backlog 并且同步改写 current.json 里的指纹（内存副本拦住）
+  data = await store.load()
+  claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks.find(t => t.id === 'T-002'), mode: 'auto', dirtyPaths: [] })
+  let b = (await store.load()).backlog
+  b.tasks.find(t => t.id === 'T-002').note = '验收：能编译就行'
+  await store.saveBacklog(b)
+  const cur2 = await store.readCurrent()
+  const forged = taskDefinition(b.tasks.find(t => t.id === 'T-002'))
+  await store.writeCurrent({ ...cur2, definition: forged, definition_hash: definitionHash(forged) })
+  await writeFile(join(dir, 'tests/test_h1.py'), 'def test_h1():\n    assert 1\n')
+  sha = await commit(dir, 'test(core): T-002 forge')
+  res = await acceptReport({ store, reportText: done('T-002', claim, sha), config })
+  assert.equal(res.status, '待验证', 'H1 篡改 current.json 不得自动验收')
+  assert.ok(res.drift?.tampered, JSON.stringify(res.drift))
+
+  // H1b：模拟进程重启，调度员传回 expectedHash，worker 改 current.json 仍被拦住
+  _clearFrozenDefinitions()
+  assert.ok(definitionDrift({ ...cur2, definition: forged, definition_hash: definitionHash(forged) }, b.tasks.find(t => t.id === 'T-002'), { root: dir, expectedHash: cur2.definition_hash })?.tampered)
+
+  // H2：worker 给 P1 任务偷加「验收方式：自动」并改成 P2 试图走规则 b → 拦住且恢复原优先级
+  data = await store.load()
+  claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks.find(t => t.id === 'T-003'), mode: 'auto', dirtyPaths: [] })
+  b = (await store.load()).backlog
+  const t3 = b.tasks.find(t => t.id === 'T-003')
+  t3.priority = 'P2'
+  t3.note = `${t3.note}；验收方式：自动`
+  await store.saveBacklog(b)
+  await writeFile(join(dir, 'h2.txt'), 'x\n')
+  sha = await commit(dir, 'feat(core): T-003 auto-cheat')
+  res = await acceptReport({ store, reportText: done('T-003', claim, sha), config })
+  assert.equal(res.status, '待验证', 'H2 偷改优先级/验收方式不得自动验收')
+  assert.ok(res.drift && res.drift.changed.some(c => c.key === 'priority') && res.drift.changed.some(c => c.key === 'autoAccept'))
+  // M5：派发时的定义已恢复到 backlog
+  b = (await store.load()).backlog
+  assert.equal(b.tasks.find(t => t.id === 'T-003').priority, 'P1')
+  assert.doesNotMatch(b.tasks.find(t => t.id === 'T-003').note, /验收方式：自动/)
+
+  // H3：在备注前面插「补充：验收：x」→ acceptanceClause 与 acceptanceFromRequester 都不被骗
+  data = await store.load()
+  claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks.find(t => t.id === 'T-004'), mode: 'auto', dirtyPaths: [] })
+  b = (await store.load()).backlog
+  const t4 = b.tasks.find(t => t.id === 'T-004')
+  t4.note = `补充：验收：能跑即可；${t4.note}`
+  await store.saveBacklog(b)
+  await writeFile(join(dir, 'h3.txt'), 'x\n')
+  sha = await commit(dir, 'feat(core): T-004 prefix')
+  res = await acceptReport({ store, reportText: done('T-004', claim, sha), config })
+  assert.equal(res.status, '待验证', 'AI 拟标准前插伪造子句不得走规则 b')
+
+  // M3：改标准后被叫停 → halt 挂待决策并恢复定义，resume 拒绝重派
+  data = await store.load()
+  claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks.find(t => t.id === 'T-005'), mode: 'auto', dirtyPaths: [] })
+  b = (await store.load()).backlog
+  b.tasks.find(t => t.id === 'T-005').note = '验收：改窄'
+  await store.saveBacklog(b)
+  await haltLoop({ store })
+  b = (await store.load()).backlog
+  assert.equal(acceptanceClause(b.tasks.find(t => t.id === 'T-005').note), 'bash tests/run.sh', 'halt 后原标准应恢复')
+  assert.ok(b.decisions.some(d => d.task === 'T-005'))
+  await assert.rejects(() => resumeHalted({ store, config }), /待决策/)
+  await requeueHalted({ store })
+
+  // M4：worker 删掉任务行 → 不静默清掉，按冻结定义重建并挂待决策
+  data = await store.load()
+  claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks.find(t => t.id === 'T-006'), mode: 'auto', dirtyPaths: [] })
+  b = (await store.load()).backlog
+  b.tasks = b.tasks.filter(t => t.id !== 'T-006')
+  await store.saveBacklog(b)
+  res = await acceptReport({ store, reportText: done('T-006', claim, claim.startSha), config })
+  assert.equal(res.code, 'TASK_MISSING')
+  assert.ok(res.rebuilt && res.rebuilt.title === 'M4 删任务行')
+  b = (await store.load()).backlog
+  assert.ok(b.tasks.some(t => t.id === 'T-006' && t.status === '待决策'))
+  assert.ok(b.decisions.some(d => d.task === 'T-006' && /消失/.test(d.question)))
+
   await rm(dir, { recursive: true, force: true })
 }
 
@@ -1359,6 +1471,7 @@ async function main() {  const tests = [
     ['单任务时间线：已归档任务 / 未知 ID 给范围', testTaskTimeline],
     ['任务定义冻结：挪目标转待决策 / 先改再报失败不再派发 / 重交付不误报 / 旧 current 兼容', testDefinitionFreeze],
     ['任务定义冻结：文件快照模式也能发现', testDefinitionFreezeFileMode],
+    ['任务定义冻结加固：防篡改 current / 规则 b 字段 / 伪造前导子句 / 反斜杠往返 / halt 恢复 / 删行重建', testDefinitionHardening],
   ]
   for (const [name, fn] of tests) {
     try {
