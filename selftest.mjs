@@ -12,7 +12,7 @@ import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requ
 import { currentWork } from './lib/tasks.js'
 import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState } from './lib/verifyflow.js'
 import { createTools } from './lib/tools.js'
-import { definitionHash, taskDefinition, acceptanceClause, _clearFrozenDefinitions, definitionDrift } from './lib/tasks.js'
+import { definitionHash, definitionHashV1, taskDefinition, acceptanceClause, _clearFrozenDefinitions, definitionDrift } from './lib/tasks.js'
 import { isPassAnswer, isRejectAnswer, routeDecision } from './lib/decide.js'
 import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged } from './lib/verify.js'
 import { weakeningExplained } from './lib/accept.js'
@@ -1524,6 +1524,77 @@ async function testExternalVerification() {
   await rm(dir, { recursive: true, force: true })
 }
 
+
+async function testExternalEdgeCases() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await commit(dir, 'chore: init')
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  let data = await store.load()
+  addTasks(data.backlog, [
+    { title: '已有同名任务', priority: 'P2', module: 'core', acceptance: 'bash tests/run.sh', note: '验收方式：自动' },
+    { title: '外部验证重交', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh', externalCheck: '发布后看 /settings' },
+  ])
+  await store.saveBacklog(data.backlog)
+
+  // 1) 重复录入带 externalCheck：不能丢，且自动加「默认通过：否」
+  data = await store.load()
+  const dupState = addTasks(data.backlog, [{ title: '已有同名任务', externalCheck: '上线后到 staging 看 /settings' }])
+  assert.equal(dupState.duplicates.length, 1)
+  assert.equal(dupState.duplicates[0].externalAdded, true)
+  await store.saveBacklog(data.backlog)
+  data = await store.load()
+  const existing = data.backlog.tasks.find(t => t.title === '已有同名任务')
+  assert.match(existing.note, /外部验证：上线后到 staging 看 \/settings/)
+  assert.match(existing.note, /默认通过：否/)
+  assert.equal(dupState.duplicates[0].externalAdded, true)
+
+  // 2) v1 老 current（没有 externalVerification、按 v1 公式算指纹）→ 升级后不算篡改
+  const v1def = { title: '外部验证重交', acceptance: 'bash tests/run.sh', priority: 'P1', autoAccept: false }
+  const legacy = { task: 'T-002', nonce: 'legacy1', def_v: 1, definition: v1def, definition_hash: definitionHashV1(v1def) }
+  data = await store.load()
+  const t2 = data.backlog.tasks.find(t => t.id === 'T-002')
+  assert.equal(definitionDrift(legacy, t2, { root: dir }), null, 'v1 记录升级后不应误报')
+
+  // 3) 打回重交：⚠ 外部验证 只出现一次
+  const claim = await claimTask({ store, backlog: data.backlog, task: t2, mode: 'manual', dirtyPaths: [] })
+  const deliver = async () => {
+    await writeFile(join(dir, 'r.txt'), `${Date.now()}\n`)
+    const sha = await commit(dir, `feat(core): T-002 r${Date.now()}`)
+    return acceptReport({ store, config, reportText: reportBlock({
+      NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-002', START_SHA: claim.startSha, COMMITS: sha,
+      TEST_CMD: 'bash tests/run.sh tests', TEST_RESULT: '—', TEST_CHANGES: '仅新增 1 个用例', GATE: '—',
+      ACCEPTANCE: 'x（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh', DECISION: '—',
+      BLOCKER: '—', DERIVED: '—', BRIEF: 'ok' }) })
+  }
+  let res = await deliver()
+  assert.equal(res.status, '待验证')
+  data = await store.load()
+  await routeDecision(store, data.backlog, 'T-002', '打回：再改')
+  data = await store.load()
+  const claim2 = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks.find(t => t.id === 'T-002'), mode: 'manual', dirtyPaths: [] })
+  await writeFile(join(dir, 'r.txt'), 'again\n')
+  const sha2 = await commit(dir, 'feat(core): T-002 again')
+  res = await acceptReport({ store, config, reportText: reportBlock({
+    NONCE: claim2.nonce, RESULT: 'DONE', TASK: 'T-002', START_SHA: claim2.startSha, COMMITS: sha2,
+    TEST_CMD: 'bash tests/run.sh tests', TEST_RESULT: '—', TEST_CHANGES: '仅新增 1 个用例', GATE: '—',
+    ACCEPTANCE: 'x（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh', DECISION: '—',
+    BLOCKER: '—', DERIVED: '—', BRIEF: 'ok' }) })
+  data = await store.load()
+  const note = data.backlog.tasks.find(t => t.id === 'T-002').note
+  assert.equal((note.match(/⚠ 外部验证：/g) || []).length, 1, note)
+
+  // 4) 撤销通道：核对完外部验证 → 撤掉「默认通过：否」，外部验证记录保留
+  const routed = await routeDecision(store, data.backlog, 'T-002', '外部验证已核对，恢复默认通过')
+  assert.equal(routed.action, 'resume-default-pass')
+  data = await store.load()
+  const after = data.backlog.tasks.find(t => t.id === 'T-002')
+  assert.doesNotMatch(after.note, /默认通过：否/)
+  assert.match(after.note, /外部验证：/)
+  await rm(dir, { recursive: true, force: true })
+}
+
 async function main() {  const tests = [
     ['backlog store + add + parse', testBacklogStore],
     ['verify tests + weakening audit', testVerifyAndWeakening],
@@ -1551,6 +1622,7 @@ async function main() {  const tests = [
     ['单任务时间线：已归档任务 / 未知 ID 给范围', testTaskTimeline],
     ['任务定义冻结：挪目标转待决策 / 先改再报失败不再派发 / 重交付不误报 / 旧 current 兼容', testDefinitionFreeze],
     ['任务定义冻结：文件快照模式也能发现', testDefinitionFreezeFileMode],
+    ['外部验证边角：重复录入不丢 / v1 记录兼容 / 重交不重复标记 / 核对后恢复默认通过', testExternalEdgeCases],
     ['硬超时与看门狗自动停：taskStaleMinutes / watchdogAutoStopMin', testStaleAndAutoStop],
     ['外部验证：录入即 hold、指纹冻结、交付带标记不自动验收', testExternalVerification],
     ['任务定义冻结加固：防篡改 current / 规则 b 字段 / 伪造前导子句 / 反斜杠往返 / halt 恢复 / 删行重建', testDefinitionHardening],

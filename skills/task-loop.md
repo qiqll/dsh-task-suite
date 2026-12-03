@@ -14,7 +14,7 @@
 3. 若 `.dsh/tasks` 未初始化 → 先 `task_init`，再回到这里。
 4. `task_loop action=start max=<默认10> hours=<默认8>`：重置会话、清 STOP。
    - 若已有 `auto/current.json`：
-     - `phase=running`：worker 可能还在跑。先 `task_status` 看开工时长；在 3 小时内就等通知，不要重复派发。
+     - `phase=running`：worker 可能还在跑。先 `task_status` 看开工时长；没超过 `taskStaleMinutes`（默认 180 分钟）就等通知，不要重复派发。
      - `phase=review_pending`：报告已到、卡在门禁复审。不要再等 worker；立刻自己审 `start_sha..HEAD`，然后 `task_accept` 同一报告 + `review="pass: ..."`（有发现则发回 worker 修复后重交）。
      - `phase=halted`：向需求方复述 `halt_note`（提交 + 半成品文件），问「继续这个任务（重新派发，带断点）」还是「放回队列」。继续 → `task_loop action=resume`（返回新的 worker_prompt，照常 subagent 派发）；放回 → `task_loop action=requeue`。**都不回滚**。
      - `phase=accepted`：说明上次验收只差落盘，直接 `task_loop action=tick` 让它清掉。

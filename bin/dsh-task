@@ -15,6 +15,8 @@ import { fileURLToPath } from 'node:url'
 import { TaskStore } from '../lib/store.js'
 import { buildStatusReport, confirmTask, addTasks, addDecision } from '../lib/tasks.js'
 import { routeDecision } from '../lib/decide.js'
+import { verifyState, timeoutDaysOf } from '../lib/verifyflow.js'
+import { RESUME_DEFAULT_PASS_RE } from '../lib/tasks.js'
 import { parseBacklog, renderBacklog, STATUS } from '../lib/markdown.js'
 import { exists, isDir, readText, runProcess, cell } from '../lib/util.js'
 
@@ -351,9 +353,10 @@ async function cmdPass(store, opts) {
         skipped.push(`- ${task.id} 已由 --except 排除`)
         continue
       }
-      // 批量确认不替你关「必须亲自看」的任务：要关就显式写 ID。
-      if (/默认通过：否|⚠\s*遗留未修 High\/Critical/.test(task.note || '')) {
-        skipped.push(`⚠ ${task.id} 标了「需你亲自看」（默认通过：否 / 遗留未修 High/Critical），批量 --pass 不处理；确认看过后用 --pass ${task.id}`)
+      // 批量确认不替你关「必须亲自看」的任务：要关就显式写 ID。判定复用 verifyState().hold，
+      // 不再维护第二份正则（外部验证 / 遗留 High-Critical / 高风险 / 改测试都算）。
+      if (verifyState(task.note, { timeoutDays: timeoutDaysOf(backlog) }).hold) {
+        skipped.push(`⚠ ${task.id} 标了「需你亲自看」，批量 --pass 不处理；确认看过后用 --pass ${task.id}`)
         continue
       }
       candidates.push(task)
@@ -560,6 +563,21 @@ async function selftest() {
     after = await store.load()
     if (after.backlog.tasks.some(task => task.id === 'T-006')) throw new Error('显式 --pass T-006 应归档')
     await store.writeSession({ run_started: Date.now(), active: false })
+  })
+
+  await check('批量 --pass 跳过只有 ⚠ 外部验证 的任务（复用 verifyState.hold）', async () => {
+    const seed = await store.load()
+    seed.backlog.tasks.push({
+      id: 'T-007', title: '外部验证任务', module: 'CLI', status: STATUS.VERIFY, deps: '—', priority: 'P2',
+      note: '验收：x；外部验证：发布后看 /settings；⚠ 外部验证：发布后看 /settings；待验证起：2026-12-01；怎么验：打开 /settings',
+    })
+    seed.backlog.nextTaskId = 'T-008'
+    await store.saveBacklog(seed.backlog)
+    const result = await runCli(['--pass'], dir)
+    if (result.code !== 0 || !/需你亲自看/.test(result.stderr)) throw new Error(`批量 --pass 应跳过外部验证任务\n${describe(result)}`)
+    const after = await store.load()
+    if (!after.backlog.tasks.some(task => task.id === 'T-007')) throw new Error('T-007 不应被批量归档')
+    if (/^### T-007\s/m.test(after.progress)) throw new Error('T-007 不应写入 dev-progress.md')
   })
 
   await check('未知 ID 报错且不写文件', async () => {

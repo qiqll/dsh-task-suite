@@ -118,7 +118,8 @@
 | 「T-0NN 选 B / 按 X 改」 | `task_answer task_id=… answer=…` |
 | 「T-0NN 怎么回事 / 复盘一下」 | `task_show task_id=… timeline=true`：按时间列出它的派发 / 结果 / 看门狗 / 决策 / 打回 / 提交 / 失败留存 / 归档与重开，已归档任务也能查 |
 | 「加个任务：…」 | `task_add` 或 `task_inbox`（自动循环在跑时用 inbox） |
-| 「这个要发布后才能确认 / 要看另一个仓库 / 要看线上」 | `task_add` 时填 `externalCheck`（写成具体命令或 URL）：录入即标「默认通过：否」，交付后带 `⚠ 外部验证`，不会自动验收、不会到期默认通过 |
+| 「这个要发布后才能确认 / 要看另一个仓库 / 要看线上」 | `task_add` 时填 `externalCheck`（写成具体命令或 URL），或用 `task_inbox external_check=…`：录入即标「默认通过：否」，交付后带 `⚠ 外部验证`，不会自动验收、不会到期默认通过 |
+| 「外部验证我核对完了 / 恢复默认通过」 | `task_answer`：撤掉「默认通过：否」，重新按超时规则处理；`外部验证：` 记录保留作为核对痕迹 |
 
 **答复路由**（`task_answer`、inbox 合并、终端 `dsh-task -d` 同一套规则）：
 
