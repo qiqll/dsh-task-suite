@@ -43,7 +43,8 @@
 ## Step 3: 实施
 
 - **范围收敛**：只做本任务。顺手发现的问题不要顺手修 —— 写进报告 `DERIVED`（最多 3 条，只收 Medium 及以上遗留或确证的同类缺陷，不收风格建议）。
-  - 衍生的任务默认记 **P3「AI 衍生 P3，只录不做」**，不会自动派发；只有你在报告里标了 `级别 安全 High` / `级别 安全 Critical` **且** `来源` 是 reviewer finding（如 `review H1`），才会按不高于父任务的优先级入队。安全例外要用 reviewer 的原话，不要自己升级。
+  - 衍生的任务默认记 **P3「AI 衍生 P3，只录不做」**，不会自动派发。唯一例外：`级别` 是 `安全 High` / `安全 Critical`，`来源` 是审查发现编号（如 `review H1`、`security-analyst H2`），**并且**带了 `审查原文`（照抄审查者对这条发现的定级与描述，截到 80 字），原文里写明了这个级别、也看得出是安全问题——三条全对上才按不高于父任务的优先级入队。`安全 High / Critical` 只能照抄审查者的定级，不许自己评。
+  - 本该在本轮修掉的 High / Critical（不论安全还是正确性问题），修不掉时**每一条都必须**写进 `DERIVED`，`级别` 照审查原文写 `High` / `Critical`（安全类写 `安全 High` / `安全 Critical`）。有这类遗留的交付不会自动验收、也不会默认通过，一定会等需求方亲自看。
 - git 模式：每完成一个逻辑单元就 commit（只 add 自己改的文件），message 带任务 ID。
 - 文件模式：直接改文件，不 commit；最后用 `git diff` 以外的普通文件比对自查改动清单。
 - 项目若维护 `current-sprint.md` / `module-spec-registry.md` 等，按需更新对应条目（只改片段）。
@@ -71,7 +72,7 @@ COMMITS: <sha1> <sha2> ...（按时间顺序；文件模式填 —）
 CHANGES: <改动文件相对路径；文件模式可填 —，由系统按快照计算；git 模式可选>
 TEST_CMD: <可在项目根直接运行的完整命令，调度员会原样重跑>
 TEST_RESULT: 基线 <x passed, y failed> → 交付后 <x passed, y failed>；既有失败：<用例名或 —>
-TEST_CHANGES: <对既有测试的每一处修改及理由；只新增用例填「仅新增 N 个用例」>
+TEST_CHANGES: <对既有测试的每一处修改及理由，写出文件路径；只新增用例填「仅新增 N 个用例」>
 GATE: code-reviewer <发现概要>；已修 <…>；跳过 <… + 理由>；security-analyst <…或 未涉及>
 ACCEPTANCE: <验收标准>（来源：backlog | AI 拟定）
 ASSUMPTIONS: <自行做的选择；无填 —>
@@ -79,7 +80,7 @@ VERIFY: <怎么验：≤3 步，用 → 连接；第一步是可运行命令或 
 DECISION: <NEEDS_DECISION 时：问题 / 选项A（推荐）代价 / 选项B 代价；否则 —>
 BLOCKER: <BLOCKED / BASELINE_RED / FAILED 时的原因与需要的动作；否则 —>
 DERIVED:
-- [P2] <一句话任务> | 涉及文件 <路径> | 来源 <review M1 / 同类缺陷 / …> | 级别 <安全 High | 安全 Critical | 一般>
+- [P2] <一句话任务> | 涉及文件 <路径> | 来源 <review M1 / security-analyst H2 / 同类缺陷 / …> | 级别 <安全 Critical / 安全 High / High / Critical / 一般> | 审查原文 <级别为 High / Critical 时照抄审查者的定级与描述，≤80 字；否则 —>
 （没有填 —；最多 3 条）
 BRIEF:
 <给需求方看的简报：做了什么、改了哪些文件、请你怎么验证。5–10 行>

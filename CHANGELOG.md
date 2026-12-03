@@ -2,6 +2,32 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## Unreleased
+
+对照 claude-task 0.3.13 之后的 review 修复（d1b110d）与 0.3.10 / 0.3.12 的功能逐项补齐，并修了几处答复与验收的偏差。
+
+### Fixed
+
+- **中文「通过」被当成打回**：答复判定用的 `\b` 只认 ASCII，`task_answer` / inbox 收到「通过」「确认」「可以」时会把待验证任务打回。现在三条答复入口（`task_answer`、inbox 合并、`dsh-task -d`）共用 `lib/decide.js` 的同一套路由。
+- **`dsh-task -d` 对待验证 / 已归档任务无效**：之前只记备注；现在待验证按通过 / 别默认通过 / 打回处理，已归档任务收到打回会重开（与 1.1.2 文档一致）。
+- **过期的批量「通过」不再写进备注**；进行中的任务收到 inbox 打回只记备注，不会被清掉 current。
+- **「⚠ 测试有改动」判得太宽**：之前只要改过任何测试文件（包括只新增用例）就不默认通过；现在只在测试改弱审计有告警时才打标。告警是否「有说明」改为逐条核对报告 `TEST_CHANGES` 是否提到对应文件（原逻辑只认「仅新增」，正好反了）。
+- **依赖改动不算高风险**：`package.json`（dependencies / devDependencies / peerDependencies / optionalDependencies / overrides / resolutions）与 `pyproject.toml`（`[project] dependencies`、optional-dependencies、poetry 依赖段）的依赖变化，以及各类 lock 文件，现在都命中高风险；只改 npm script 不算。
+
+### Changed
+
+- **安全例外须附审查原文**：`DERIVED` 新增 `审查原文` 字段；`级别` 为安全 High/Critical、来源是审查编号、原文写明该级别且属安全类，三条全对上才按父任务优先级入队，否则按 P3 录并在 `derivedNotes` 里说明原因。
+- **遗留未修的 High / Critical**（安全与一般正确性都算）：不自动验收、不默认通过，备注加 `默认通过：否；⚠ 遗留未修 High/Critical：…`，面板 hold 原因同步显示。
+- **基线修复任务**不受衍生层级 / 数量上限约束；查重命中时复用已有 ID，并写进被阻塞任务的依赖列。
+- **自动循环在跑时**，`dsh-task -d` / `--pass` 改投 inbox，由调度员下次 tick 合并，不再与调度员并发写 backlog。
+
+### Added
+
+- **后续迹象排序**（`lib/signals.js`，对齐 verify_signals.sh）：纯 git 判定待验证任务之后是否被别的任务改过同批非热点文件、是否有依赖 / 衍生任务已交付、改动是否用户可见；到期预告、`task_status`、面板待验证卡片都按「无迹象且用户可见 → 无迹象 → 未检查 → ✓」排，并写 `后续迹象：` 子句。只影响先看哪条。
+- **到期预告通知**：预告时发一条 `待验证到期` 通知（`TASK_NOTIFY` 打开时），先看的列在前。
+- **单任务时间线**：`task_show task_id=T-0NN timeline=true`（已归档任务直接查）按时间列出 run.log 事件、相关提交（记账提交单独标出）、失败留存 ref、待决策 / 人工阻塞 / 未合并答复、归档与重开、父任务与衍生任务；未知 ID 提示现有 ID 范围。
+- `task-loop` skill：worker 因 API 错误 / 连接重置等中断时先核对现场、用同一 nonce 续做（最多 2 次），再按失败处理。
+
 ## 1.2.1 — 2026-11-30
 
 反馈入口补齐：用户不用再翻仓库才能提问题。

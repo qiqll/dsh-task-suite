@@ -148,6 +148,11 @@ window.__ModuleLoader__.load({
             h('span', { className: 'dts-verify-key' }, '原因'),
             h('span', { className: 'dts-verify-hold' }, card.holdReasons.join('；')))
           : null,
+        card.signal
+          ? h('div', { className: 'dts-verify-row' },
+            h('span', { className: 'dts-verify-key' }, '迹象'),
+            h('span', { className: 'dts-verify-accept', title: card.signal }, card.signal))
+          : null,
         card.acceptance
           ? h('div', { className: 'dts-verify-row' },
             h('span', { className: 'dts-verify-key' }, '验收'),

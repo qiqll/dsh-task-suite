@@ -13,7 +13,8 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
 import { TaskStore } from '../lib/store.js'
-import { buildStatusReport, answerTask, confirmTask, addTasks, addDecision } from '../lib/tasks.js'
+import { buildStatusReport, confirmTask, addTasks, addDecision } from '../lib/tasks.js'
+import { routeDecision } from '../lib/decide.js'
 import { parseBacklog, renderBacklog, STATUS } from '../lib/markdown.js'
 import { exists, isDir, readText, runProcess, cell } from '../lib/util.js'
 
@@ -31,7 +32,8 @@ const HELP = `dsh-task — DeepSeek Harness 任务池终端命令（对齐 claud
 
 动作：
   --status              打印任务池概览：各优先级 / 状态计数、进行中、待验证、待决策、阻塞、下一步建议
-  -d, --decision <ID…>  给「待决策 / 阻塞」任务写答复，任务回到「待开始」；ID 逗号分隔可一次写多个
+  -d, --decision <ID…>  答复任务；ID 逗号分隔可一次写多个。待决策 / 阻塞 → 待开始；待验证 → 通过类归档、
+                        「别默认通过」保留并标记、其余打回；已归档 + 打回类 → 重开
   --pass [ID…]          确认「待验证」通过并归档到 dev-progress.md（不写 ID = 全部待验证任务）
   --except <ID…>        与 --pass 搭配使用，排除指定 ID；可重复，逗号分隔
   --selftest            在临时目录造最小任务池自检，不触碰真实 .dsh/tasks/
@@ -55,6 +57,7 @@ const HELP = `dsh-task — DeepSeek Harness 任务池终端命令（对齐 claud
      └──► 已取消 └──► 阻塞  └──► 打回（验证不通过，回到进行中）
 
   -d 答复后：待决策 / 阻塞 → 待开始；--pass 只处理「待验证」，归档后写入 dev-progress.md。
+  自动循环在跑时 -d / --pass 改投 inbox（.dsh/tasks/inbox/），由调度员下次 tick 合并。
   写操作前先读现状，写入用临时文件 + rename，写后回读校验。
 
 文件：只读写项目下的 .dsh/tasks/backlog.md 与 dev-progress.md（运行流水追加到 auto/run.log），
@@ -211,58 +214,86 @@ async function cmdStatus(store) {
   return 0
 }
 
+/** 自动循环在跑时，backlog / dev-progress 只由调度员写：终端答复改投 inbox，下次 tick 合并。 */
+async function loopRunning(store) {
+  const session = await store.readSession()
+  return !!session && session.active !== false
+}
+
+async function deliverToInbox(store, ids, body, label) {
+  for (const id of ids) {
+    const written = await store.writeInbox({ type: 'decision', ref: id, body })
+    out(`✓ ${id} 已投递 ${store.rel(written?.path || store.inboxDir)}`)
+  }
+  out('')
+  out(`自动循环正在运行：${label}已写进 inbox（${ids.length} 条），调度员下次 tick 时合并，不直接改 backlog。`)
+  return 0
+}
+
+const ACTION_TEXT = {
+  confirm: '已确认并归档',
+  hold: '不默认通过，保留待验证',
+  reject: '已打回，重新排队',
+  reopen: '已重开（打回），重新排队',
+  answer: '已答复',
+  note: '答复已写进备注，状态不变',
+  stale: '已跳过（过期的通过类答复）',
+}
+
 async function cmdDecision(store, opts) {
   const ids = parseIdList(opts.ids, '-d')
   const body = await resolveBody(opts.body)
   const data = await store.load()
   const backlog = data.backlog
+  const archived = data.archived || await store.archivedIds()
 
-  if (!backlog.tasks.length && !backlog.decisions.length) {
+  if (!backlog.tasks.length && !backlog.decisions.length && !archived.size) {
     throw new CliError(3, `任务池为空：backlog.md 里还没有任何任务，无法答复 ${ids.join('、')}。先用 task_add 录入需求，再 -d 答复。`)
   }
 
-  const entries = ids.map(id => ({
-    id,
-    task: backlog.tasks.find(task => task.id === id),
-    decision: backlog.decisions.find(row => row.task === id),
-  }))
-  const unknown = entries.filter(entry => !entry.task && !entry.decision).map(entry => entry.id)
+  const unknown = ids.filter(id => !backlog.tasks.some(t => t.id === id) && !backlog.decisions.some(d => d.task === id) && !archived.has(id))
   if (unknown.length) {
-    throw new CliError(3, `未知任务 ID：${unknown.join('、')}。backlog 的 P0–P3 表和「待决策」表里都没有该 ID（--status 可查看现有任务）。`)
+    throw new CliError(3, `未知任务 ID：${unknown.join('、')}。backlog 的 P0–P3 表、「待决策」表和 dev-progress.md 归档里都没有该 ID（--status 可查看现有任务）。`)
   }
 
-  const warnings = entries
-    .filter(entry => entry.task && entry.task.status !== STATUS.DECISION && entry.task.status !== STATUS.BLOCKED)
-    .map(entry => `⚠ ${entry.id} 当前状态「${entry.task.status}」，不是「待决策 / 阻塞」；仍记录答复，状态不变。`)
+  if (await loopRunning(store)) return deliverToInbox(store, ids, body, '答复')
 
-  for (const entry of entries) {
-    const previous = entry.task?.status
-    await answerTask(store, backlog, entry.id, body)
-    // answerTask 只在任务行存在时保存；只剩「待决策」行的任务要自己落盘。
-    if (!entry.task) await store.saveBacklog(backlog)
+  for (const id of ids) {
+    const before = backlog.tasks.find(row => row.id === id)
+    const previous = before?.status
+    const routed = await routeDecision(store, backlog, id, body)
+    if (routed.action === 'unknown') throw new CliError(3, routed.text)
+    if (routed.event) await store.log(`${id} | ${routed.event} | dsh-task -d | ${body.slice(0, 120)}`)
 
+    // 写后回读校验：状态与归档必须和路由结论一致。
     const raw = await readText(store.backlogPath)
     const after = parseBacklog(raw)
-    const task = after.tasks.find(row => row.id === entry.id)
-    if (entry.task && !task) failVerify(`${entry.id} 答复后从 backlog 中消失`)
-    if (entry.task && !raw.includes(cell(entry.task.note))) failVerify(`${entry.id} 的备注没有写入答复内容`)
-    if (after.decisions.some(row => row.task === entry.id)) failVerify(`${entry.id} 的「待决策」行没有清除`)
-    if (task && (previous === STATUS.DECISION || previous === STATUS.BLOCKED) && task.status !== STATUS.TODO) {
-      failVerify(`${entry.id} 答复后状态为「${task.status}」，应为「${STATUS.TODO}」`)
+    const row = after.tasks.find(t => t.id === id)
+    if (after.decisions.some(d => d.task === id) && ['answer', 'confirm', 'reject', 'reopen'].includes(routed.action)) {
+      failVerify(`${id} 的「待决策」行没有清除`)
+    }
+    if (routed.action === 'confirm') {
+      if (row) failVerify(`${id} 确认后仍在 backlog.md 中`)
+      if (!new RegExp(`^### ${id}\\s`, 'm').test(await readText(store.progressPath))) failVerify(`${id} 的归档记录没有写入 dev-progress.md`)
+    }
+    if ((routed.action === 'reject' || routed.action === 'reopen') && row?.status !== STATUS.REWORK) {
+      failVerify(`${id} 打回后状态为「${row?.status ?? '缺失'}」，应为「${STATUS.REWORK}」`)
+    }
+    if (routed.action === 'answer' && (previous === STATUS.DECISION || previous === STATUS.BLOCKED) && row?.status !== STATUS.TODO) {
+      failVerify(`${id} 答复后状态为「${row?.status}」，应为「${STATUS.TODO}」`)
+    }
+    if ((routed.action === 'answer' || routed.action === 'note') && before && row && !raw.includes(cell(body).slice(0, 20))) {
+      failVerify(`${id} 的备注没有写入答复内容`)
     }
 
-    if (previous === STATUS.DECISION || previous === STATUS.BLOCKED) {
-      out(`✓ ${entry.id} 已答复 → ${STATUS.TODO}`)
-    } else if (!entry.task) {
-      out(`✓ ${entry.id} 已答复（已清除「待决策」行）`)
-    } else {
-      out(`✓ ${entry.id} 已答复（状态保持「${task?.status ?? '—'}」）`)
-    }
+    const tail = row && row.status !== previous ? `（${previous ?? '—'} → ${row.status}）` : row ? `（状态「${row.status}」）` : ''
+    const line = `${ACTION_TEXT[routed.action] || routed.action}${tail}`
+    if (routed.action === 'stale' || routed.action === 'note') err(`⚠ ${id} ${line}`)
+    else out(`✓ ${id} ${line}`)
   }
 
-  for (const warning of warnings) err(warning)
   out('')
-  out(`共 ${entries.length} 条答复写入 ${store.rel(store.backlogPath)}（已回读校验）`)
+  out(`共 ${ids.length} 条答复写入 ${store.rel(store.backlogPath)}（已回读校验）`)
   return 0
 }
 
@@ -308,6 +339,11 @@ async function cmdPass(store, opts) {
       }
       candidates.push(task)
     }
+  }
+
+  if (candidates.length && await loopRunning(store)) {
+    for (const line of skipped) err(line)
+    return deliverToInbox(store, candidates.map(task => task.id), '通过', '确认')
   }
 
   if (!candidates.length) {
@@ -448,6 +484,46 @@ async function selftest() {
     if (!/需求方确认（dsh-task --pass）/.test(after.progress)) throw new Error('归档记录缺少关闭方式')
     const leftovers = (await readdir(join(dir, STATE_DIR))).filter(name => name.includes('.tmp-'))
     if (leftovers.length) throw new Error(`发现未清理的临时文件：${leftovers.join(', ')}`)
+  })
+
+  await check('-d 中文「通过」归档待验证；打回已归档任务会重开；过期「通过」跳过', async () => {
+    const seed = await store.load()
+    seed.backlog.tasks.push({ id: 'T-006', title: '待验证丙', module: 'CLI', status: STATUS.VERIFY, deps: '—', note: '验收：x', priority: 'P2' })
+    seed.backlog.nextTaskId = 'T-007'
+    await store.saveBacklog(seed.backlog)
+    let result = await runCli(['-d', 'T-006', '通过'], dir)
+    if (result.code !== 0) throw new Error(`-d 通过 退出码应为 0\n${describe(result)}`)
+    let after = await store.load()
+    if (after.backlog.tasks.some(task => task.id === 'T-006')) throw new Error(`中文「通过」应归档 T-006\n${describe(result)}`)
+    if (!/^### T-006\s/m.test(after.progress)) throw new Error('dev-progress.md 缺少 T-006 归档记录')
+    result = await runCli(['-d', 'T-006', '打回：按钮文案不对'], dir)
+    if (result.code !== 0) throw new Error(`-d 打回已归档 退出码应为 0\n${describe(result)}`)
+    after = await store.load()
+    const reopened = after.backlog.tasks.find(task => task.id === 'T-006')
+    if (!reopened || reopened.status !== STATUS.REWORK) throw new Error(`T-006 应重开为「${STATUS.REWORK}」\n${describe(result)}`)
+    const noteBefore = after.backlog.tasks.find(task => task.id === 'T-001').note
+    result = await runCli(['-d', 'T-001', '通过'], dir)
+    if (result.code !== 0 || !/已跳过/.test(result.stderr)) throw new Error(`过期「通过」应跳过\n${describe(result)}`)
+    after = await store.load()
+    if (after.backlog.tasks.find(task => task.id === 'T-001').note !== noteBefore) throw new Error('过期「通过」不应改 T-001 备注')
+  })
+
+  await check('自动循环在跑：-d / --pass 改投 inbox，不直接改 backlog', async () => {
+    const seed = await store.load()
+    seed.backlog.tasks.find(task => task.id === 'T-006').status = STATUS.VERIFY
+    await store.saveBacklog(seed.backlog)
+    await store.writeSession({ run_started: Date.now(), max: 5, hours: 8, done: 0, noprog: 0, active: true })
+    const backlogPath = join(dir, STATE_DIR, 'backlog.md')
+    const before = await readText(backlogPath)
+    let result = await runCli(['-d', 'T-006', '打回：再看看'], dir)
+    if (result.code !== 0 || !/已投递/.test(result.stdout)) throw new Error(`循环在跑时 -d 应投递 inbox\n${describe(result)}`)
+    result = await runCli(['--pass'], dir)
+    if (result.code !== 0 || !/已投递/.test(result.stdout)) throw new Error(`循环在跑时 --pass 应投递 inbox\n${describe(result)}`)
+    if (await readText(backlogPath) !== before) throw new Error('循环在跑时不应直接改 backlog.md')
+    const inbox = await store.readInbox()
+    if (inbox.length !== 2 || !inbox.every(entry => entry.type === 'decision' && entry.ref === 'T-006')) throw new Error(`inbox 投递不对：${JSON.stringify(inbox.map(e => [e.type, e.ref]))}`)
+    for (const entry of inbox) await store.archiveInbox(entry)
+    await store.writeSession({ run_started: Date.now(), active: false })
   })
 
   await check('未知 ID 报错且不写文件', async () => {

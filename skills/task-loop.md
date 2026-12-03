@@ -39,15 +39,17 @@
 3. **待验证到期检查（tick 自动做）**：每次 tick 在合并 inbox 之后、挑任务之前跑一遍，不需要你手动触发。
    - backlog 的 `**待验证超时：** N 天`（缺省 7；`0` 关闭）决定到期默认通过。到期前 1 天写 `超时预告` 并在 `run.log` 记 `VERIFY_DUE`；满 24 小时且交付提交仍在分支上则归档「已完成」，记 `TIMEOUT_PASS`，`dev-progress.md` 的关闭方式写 `超时默认通过（N 天无人打回）`。
    - 交付提交已不在分支 / 已被 revert，或文件快照差异为空 → **不关闭**，挂「待决策」，选项：打回重做 / 取消 / 仍按通过关闭。
-   - `⚠ 高风险区域改动`、`⚠ 测试有改动`、`默认通过：否` 的任务一律不默认通过；需求方说「别默认通过 / 我要亲自看」时用 `task_answer` 或 inbox decision 记下即可。
-   - tick 的返回文本里会带本次预告 / 归档 / hold 的任务，照实转告需求方（一句话即可）。
+   - `⚠ 高风险区域改动`、`⚠ 测试有改动`、`⚠ 遗留未修 High/Critical`、`默认通过：否` 的任务一律不默认通过；需求方说「别默认通过 / 我要亲自看」时用 `task_answer` 或 inbox decision 记下即可。
+   - **先看哪条**：预告列表按「后续迹象」排（纯 git 机械判定）：之后有别的已归档 / 待验证任务改过同批非热点文件，或依赖 / 衍生自它的任务已交付 → `后续迹象：✓ …` 排最后；没有迹象且改动用户可见（UI / CLI / 接口 / 文档）或查不到交付提交 → 排最前。被 ≥4 个任务改过的热点文件、测试、版本号、changelog、lock 不算。只影响顺序，不影响关不关。预告时发**一条**通知（`TASK_NOTIFY` 打开时），先看的列在前。
+   - tick 的返回文本里会带本次预告 / 归档 / hold 的任务，照实转告需求方（一句话即可，按返回的顺序）。
 
-4. **衍生任务**：报告 `DERIVED` 录入的任务默认 P3「AI 衍生 P3，只录不做」，循环**不会派发**。只有 reviewer 定为 `安全 High` / `安全 Critical` 且来源是 reviewer finding 的，才按不高于父任务的优先级入队；`BASELINE_RED` 产生的基线修复任务同样只录不做，会挂「待决策」等需求方决定是否提高优先级（不计无进展）。需求方让你做某条衍生任务时，把它挪到 P0–P2 表（或改优先级）后循环就会派发，即使备注里还留着「只录不做」。
+4. **衍生任务**：报告 `DERIVED` 录入的任务默认 P3「AI 衍生 P3，只录不做」，循环**不会派发**。唯一例外是审查判定的安全 High / Critical：`级别` 为 `安全 High|安全 Critical`、`来源` 是审查发现编号、**并且**带 `审查原文`（原文写明该级别且属安全类），三条全对上才按不高于父任务的优先级入队；有一条对不上就按 P3 录，`task_accept` 返回的 `derivedNotes` 会说明原因，转告需求方。`BASELINE_RED` 产生的基线修复任务同样只录不做，但不受层级 / 数量上限约束，查重命中时用已有条目的 ID，并写进被阻塞任务的依赖列；然后挂「待决策」等需求方决定是否提级（不计无进展）。需求方让你做某条衍生任务时，把它挪到 P0–P2 表（或改优先级）后循环就会派发，即使备注里还留着「只录不做」。
+5. **遗留未修的 High / Critical**：报告 `DERIVED` 里有任何 `级别` 为 High / Critical 的条目（安全的、一般正确性的都算），`task_accept` 不做自动验收，结论一律「待验证」，备注加 `默认通过：否` 与 `⚠ 遗留未修 High/Critical：…`。简报里要明确告诉需求方这条必须亲自看。
 
 ## C. 验收（worker 完成通知到达时）
 
 1. 从通知里找 `=== TASK-AUTO REPORT ===` 到 `=== END REPORT ===` 的报告块。找不到 → 若 worker 已结束，按 **FAILED（无报告）** 处理；仍在运行则等。
-2. 调 `task_accept report=<报告块原文>`。它会做机器闸门：nonce 一致性、提交归属（每个提交必须含任务 ID 且在 COMMITS 里）、越界/遗留文件、用基线 worktree 重跑 `TEST_CMD` 比对失败、测试改弱审计、高风险路径。**不要信 worker 自报的测试结果。**
+2. 调 `task_accept report=<报告块原文>`。它会做机器闸门：nonce 一致性、提交归属（每个提交必须含任务 ID 且在 COMMITS 里）、越界/遗留文件、用基线 worktree 重跑 `TEST_CMD` 比对失败、测试改弱审计（告警涉及的文件都要在报告 `TEST_CHANGES` 里说明，否则挂待决策）、高风险路径（含 `package.json` / `pyproject.toml` 依赖段变化与 lock 文件；只加 npm script 不算）。**不要信 worker 自报的测试结果。**
    全过时它可能**直接归档**（自动验收）：只改了测试（规则 a），或 P2/P3 且备注含 `验收方式：自动`、验收标准来自 backlog（规则 b）。没有自动验收的进「待验证」，note 里会写 `待验证起` 与 `怎么验`（来自报告 `VERIFY`；老报告没有就标「待补」）。
 3. 按返回的 `action` 处理：
 
@@ -59,6 +61,8 @@
 | `review` | worker 派不了 reviewer：你自己审 `start_sha..HEAD`（或再派一个 fresh-context code review）。无 High/Critical/Medium → `task_accept` 同报告 + `review="pass: 已复审，..."`，验收继续。有发现 → 用 `send_message` 发回 `worker-T-0NN`（同一 nonce），让它修完重交报告；重交后仍可带 `review` 验收。 |
 | `fix_test_cmd` | 把 TEST_CMD 不合规原因用 `send_message` 发回同一 worker，让它重给合规命令并重跑。 |
 | `retry_or_stop` | 失败已记录。失败 1 次且任务回到待开始 → tick 会重派（带失败原因）；连续 2 次已自动改「阻塞」→ 报给需求方，不要硬试。 |
+
+**先分辨是不是基础设施中断**：worker 因 API 错误 / 连接重置 / 限流等平台原因停下、没交报告，不算任务失败——先 `task_audit start_sha=<current.start_sha> task_id=<ID>` 核对提交与遗留文件，再用 `send_message` 让同一个 worker 从断点续做（同一 nonce），每个任务最多续 2 次；第 3 次仍中断才按 FAILED（无报告）`task_accept`。worker 已不可续（会话结束）时直接按 FAILED 处理。
 | `halt` | 验收区间出现非本任务提交，工作区独占被打破：停止派发，把提交列表贴给需求方，等人工。 |
 
 4. 每次 `task_accept` 后回到 B，同一回合内继续 tick，直到 idle / stop / 需要人。
@@ -70,11 +74,12 @@ worker 在后台跑，你随时能接话。**不要因为需求方说话就自�
 | 需求方说 | 你做 |
 |---------|------|
 | 「加个任务：…」 | `task_inbox type=task text=…`。worker 在跑 → 回「已投递，当前任务结束后合并」；空闲 → `task_merge` 后 tick。 |
-| 「T-0NN 选 B / 按 X 做 / 通过 / 打回：…」 | `task_answer task_id=T-0NN answer=…`，或 `task_inbox type=decision ref=T-0NN text=…`。打回一个**已归档**任务会自动重开（按 dev-progress 记录重建行）。 |
+| 「T-0NN 选 B / 按 X 做 / 通过 / 打回：…」 | worker 在跑 → `task_inbox type=decision ref=T-0NN text=…`；空闲 → `task_answer task_id=T-0NN answer=…`。两者路由规则相同（见 skill `task-admin` 的「答复路由」）：待验证的通过类归档、其他打回；打回**已归档**任务会自动重开；非待验证任务收到过期的「通过」直接跳过。需求方在终端用 `dsh-task -d` / `--pass` 时，循环在跑会自动改投 inbox。 |
 | 「T-0NN 别默认通过 / 我要亲自看」 | `task_answer task_id=T-0NN answer="别默认通过，我要亲自看"`：保留待验证、撤掉超时预告、备注标 `默认通过：否`。 |
 | 「暂停 / 这个做完就停」 | `task_loop action=stop`（会在当前任务做完后生效，因为 tick 在派发前检查 STOP）。 |
 | 「立刻停」 | `interrupt_agent` 停 worker，再 `task_loop action=halt`。提交保留、不回滚；current 记断点。之后需求方说「继续」→ `task_loop action=resume`；说「放回队列」→ `action=requeue`。 |
 | 「进度 / 状态」 | `task_status`；必要时追加最近 8 行 run.log 与待决策清单。 |
+| 「T-0NN 怎么回事 / 卡在哪」 | `task_show task_id=T-0NN timeline=true`：按时间列出该任务的派发、结果、看门狗、决策、打回、提交、失败留存、归档与重开。 |
 | 「继续 / 开始」 | `task_loop action=start`（或恢复后 tick）。 |
 
 worker 运行期间你**只写** inbox 与 auto 状态，不改 backlog / dev-plan、不 commit —— 避免和 worker 的提交交错。

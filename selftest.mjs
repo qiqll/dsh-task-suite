@@ -12,6 +12,10 @@ import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requ
 import { currentWork } from './lib/tasks.js'
 import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState } from './lib/verifyflow.js'
 import { createTools } from './lib/tools.js'
+import { isPassAnswer, routeDecision } from './lib/decide.js'
+import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged } from './lib/verify.js'
+import { weakeningExplained } from './lib/accept.js'
+import { buildSignalContext, verifySignals } from './lib/signals.js'
 import { notifyTask, composeNotifyMessage, notifySettings } from './lib/notify.js'
 
 async function pathExists(p) { try { await access(p); return true } catch { return false } }
@@ -624,7 +628,7 @@ async function testDerivedP3Security() {
       DECISION: '—', BLOCKER: '—',
       DERIVED: [
         '[P2] 补充并发边界测试 | 涉及文件 tests/test_edge.py | 来源 review M1 | 级别 一般',
-        '修复鉴权绕过 | 涉及文件 auth/login.py | 来源 review H1 | 级别 安全 Critical',
+        '修复鉴权绕过 | 涉及文件 auth/login.py | 来源 review H1 | 级别 安全 Critical | 审查原文 H1 Critical：登录接口可绕过鉴权',
         '补鉴权文档 | 涉及文件 docs/auth.md | 来源 同类缺陷 | 级别 安全 High',
       ],
       BRIEF: '交付并衍生三条。',
@@ -642,9 +646,16 @@ async function testDerivedP3Security() {
   assert.equal(general.priority, 'P3')
   assert.match(general.note, /AI 衍生 P3，只录不做/)
   assert.equal(security.priority, 'P2') // 安全例外：不高于父任务（P2）
-  assert.match(security.note, /安全例外/)
+  assert.match(security.note, /安全衍生（Critical），排队/)
+  assert.match(security.note, /审查原文：H1 Critical/)
   assert.equal(docs.priority, 'P3') // 来源不是 reviewer finding → 不例外
   assert.match(docs.note, /只录不做/)
+  assert.ok(res.derivedNotes.some(n => n.includes('来源不是审查发现编号')), JSON.stringify(res.derivedNotes))
+  // 遗留未修的 High/Critical：父任务不默认通过
+  const parent = data.backlog.tasks.find(t => t.id === 'T-001')
+  assert.match(parent.note, /默认通过：否/)
+  assert.match(parent.note, /⚠ 遗留未修 High\/Critical：修复鉴权绕过（安全 Critical）/)
+  assert.equal(res.unfixed.length, 2)
   assert.equal(nextTask(data.backlog, data.archived).task.id, security.id)
   // 人工把 P3 衍生任务挪出 P3 表后照常派发（即使 note 里还有只录不做）
   general.priority = 'P1'
@@ -978,6 +989,219 @@ async function testRunLogEvents() {
   await rm(dir, { recursive: true, force: true })
 }
 
+
+async function testDecisionRouting() {
+  // JS 的 \b 接不上中文：「通过」必须按通过处理，不能被当成打回。
+  for (const t of ['通过', '通过，可以合入', '没问题', '确认', 'OK', 'ok 的', 'LGTM', '可以']) assert.ok(isPassAnswer(t), t)
+  for (const t of ['不通过', '打回：文案不对', '通过不了', '选 B', 'okay不行']) assert.ok(!isPassAnswer(t), t)
+
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [
+    { title: '待验证任务', priority: 'P2', module: 'core', acceptance: 'x' },
+    { title: '待开始任务', priority: 'P2', module: 'core', acceptance: 'x' },
+    { title: '进行中任务', priority: 'P2', module: 'core', acceptance: 'x' },
+  ])
+  data.backlog.tasks[0].status = '待验证'
+  data.backlog.tasks[2].status = '进行中'
+  await store.saveBacklog(data.backlog)
+  await store.writeInbox({ type: 'decision', ref: 'T-001', body: '通过' })
+  await store.writeInbox({ type: 'decision', ref: 'T-002', body: '通过' })
+  await store.writeInbox({ type: 'decision', ref: 'T-003', body: '打回：别做了' })
+  const merged = await mergeInbox({ store, config: {} })
+  assert.equal(merged.errors.length, 0, JSON.stringify(merged.errors))
+  assert.equal(merged.merged.length, 3)
+  const after = await store.load()
+  assert.ok(!after.backlog.tasks.some(t => t.id === 'T-001'), 'T-001 应按「通过」归档')
+  assert.match(after.progress, /### T-001 .*[\s\S]*关闭方式：\*\* 需求方确认/)
+  const t2 = after.backlog.tasks.find(t => t.id === 'T-002')
+  assert.equal(t2.status, '待开始')
+  assert.doesNotMatch(t2.note, /需求方/, '过期「通过」不应写备注')
+  const t3 = after.backlog.tasks.find(t => t.id === 'T-003')
+  assert.equal(t3.status, '进行中', '进行中的任务不能被 inbox 打回清掉')
+  assert.match(t3.note, /需求方答复（\d{4}-\d{2}-\d{2}，inbox）：打回：别做了/)
+  assert.deepEqual(Object.fromEntries(merged.decisions.map(d => [d.task, d.action])), { 'T-001': 'confirm', 'T-002': 'stale', 'T-003': 'note' })
+  const log = await readFile(store.runLogPath, 'utf8')
+  assert.match(log, /T-001 \| DECIDED \| inbox\/confirm/)
+  assert.doesNotMatch(log, /T-002 \| DECIDED/)
+  // 已归档 + 非打回 → 跳过；已归档 + 打回 → 重开
+  let routed = await routeDecision(store, after.backlog, 'T-001', '好的')
+  assert.equal(routed.action, 'stale')
+  routed = await routeDecision(store, after.backlog, 'T-001', '打回：漏了一个入口')
+  assert.equal(routed.action, 'reopen')
+  assert.equal(routed.task.status, '打回')
+  await rm(dir, { recursive: true, force: true })
+}
+
+async function testRiskyDependencies() {
+  assert.equal(npmDepsChanged('{"scripts":{"a":"x"},"dependencies":{"l":"1"}}', '{"scripts":{"a":"y"},"dependencies":{"l":"1"}}'), false)
+  assert.equal(npmDepsChanged('{"dependencies":{"l":"1"}}', '{"dependencies":{"l":"2"}}'), true)
+  assert.equal(npmDepsChanged('{"devDependencies":{}}', '{"devDependencies":{"x":"1"}}'), true)
+  const py = deps => `[project]\nname = "x"\nversion = "1"\ndependencies = [\n  ${deps}\n]\n\n[tool.pytest.ini_options]\naddopts = "-q"\n`
+  assert.equal(pyprojectDepsChanged(py('"a>=1"'), py('"a>=1"').replace('version = "1"', 'version = "2"')), false)
+  assert.equal(pyprojectDepsChanged(py('"a>=1"'), py('"a>=2"')), true)
+  assert.equal(pyprojectDepsChanged('[tool.poetry.dependencies]\na = "1"\n', '[tool.poetry.dependencies]\na = "2"\n'), true)
+
+  const dir = await makeRepo()
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'x', scripts: { t: 'a' }, dependencies: { l: '1' } }, null, 2))
+  const start = await commit(dir, 'chore: base')
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'x', scripts: { t: 'b' }, dependencies: { l: '1' } }, null, 2))
+  await commit(dir, 'chore: T-001 script only')
+  assert.deepEqual(await riskyPaths(['package.json'], gitPairReader(dir, start)), [])
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'x', scripts: { t: 'b' }, dependencies: { l: '2' } }, null, 2))
+  await writeFile(join(dir, 'yarn.lock'), 'l@2\n')
+  await commit(dir, 'chore: T-001 bump')
+  assert.deepEqual(await riskyPaths(['package.json', 'yarn.lock', 'src/a.js'], gitPairReader(dir, start)), ['package.json（依赖段）', 'yarn.lock'])
+  await rm(dir, { recursive: true, force: true })
+}
+
+async function testWeakeningMarkers() {
+  assert.equal(weakeningExplained(['tests/test_old.py 断言净减少（-1 +0）'], '仅新增 1 个用例'), false)
+  assert.equal(weakeningExplained(['tests/test_old.py 断言净减少（-1 +0）'], 'test_old.py：旧断言针对已删除的接口，改为新接口'), true)
+  assert.equal(weakeningExplained(['tests/a.py 消失的用例: test_x', 'tests/b.py 新增 1 处 skip/xfail/only 标记'], 'tests/a.py 合并用例'), false)
+
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await writeFile(join(dir, 'tests/test_old.py'), 'def test_one():\n    assert 1\n\ndef test_two():\n    assert 2\n')
+  await commit(dir, 'chore: base tests')
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  let data = await store.load()
+  addTasks(data.backlog, [
+    { title: '只新增用例', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh' },
+    { title: '改了既有断言', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh' },
+  ])
+  await store.saveBacklog(data.backlog)
+  const fields = (id, claim, sha, extra = {}) => reportBlock({
+    NONCE: claim.nonce, RESULT: 'DONE', TASK: id, START_SHA: claim.startSha, COMMITS: sha,
+    TEST_CMD: 'bash tests/run.sh tests', TEST_RESULT: '—', TEST_CHANGES: '仅新增 1 个用例', GATE: '—',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh',
+    DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: 'ok', ...extra,
+  })
+  // 只新增用例：没有改弱告警 → 不打「⚠ 测试有改动」，到期可以默认通过
+  let claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  await writeFile(join(dir, 'src.txt'), 'v1\n')
+  await writeFile(join(dir, 'tests/test_new.py'), 'def test_new():\n    assert 1\n')
+  let sha = await commit(dir, 'feat(core): T-001 add')
+  let res = await acceptReport({ store, reportText: fields('T-001', claim, sha), config })
+  assert.equal(res.status, '待验证', JSON.stringify(res))
+  data = await store.load()
+  assert.doesNotMatch(data.backlog.tasks.find(t => t.id === 'T-001').note, /⚠ 测试有改动/)
+  // 改了既有断言、TEST_CHANGES 写明文件与理由 → 只打标记（不默认通过），不挂待决策
+  claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks.find(t => t.id === 'T-002'), mode: 'manual', dirtyPaths: [] })
+  await writeFile(join(dir, 'tests/test_old.py'), 'def test_one():\n    assert 1\n\ndef test_two():\n    pass\n')
+  sha = await commit(dir, 'test(core): T-002 relax')
+  res = await acceptReport({ store, reportText: fields('T-002', claim, sha, { TEST_CHANGES: 'tests/test_old.py：test_two 的断言依赖已下线的接口' }), config })
+  assert.equal(res.status, '待验证', JSON.stringify(res))
+  data = await store.load()
+  assert.match(data.backlog.tasks.find(t => t.id === 'T-002').note, /⚠ 测试有改动/)
+  assert.ok(!data.backlog.decisions.some(d => d.task === 'T-002'), JSON.stringify(data.backlog.decisions))
+  await rm(dir, { recursive: true, force: true })
+}
+
+async function testBaselineRepairReuse() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const config = { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3, testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  await startLoop({ store, config, max: 5, hours: 8 })
+  let data = await store.load()
+  // 第二个任务已是第 2 层衍生：普通衍生会被层级上限挡掉，基线修复不受限。
+  addTasks(data.backlog, [
+    { title: '甲', priority: 'P1', module: 'core', acceptance: 'x' },
+    { title: '乙', priority: 'P1', module: 'core', acceptance: 'x', note: '衍生层级：2' },
+  ])
+  await store.saveBacklog(data.backlog)
+  const red = (id, claim) => reportBlock({
+    NONCE: claim.nonce, RESULT: 'BASELINE_RED', TASK: id, START_SHA: claim.startSha, COMMITS: '—',
+    TEST_CMD: 'bash tests/run.sh', TEST_RESULT: 'tests/test_x.py::test_a', TEST_CHANGES: '—', GATE: '—',
+    ACCEPTANCE: '—', ASSUMPTIONS: '—', DECISION: '—', BLOCKER: '基线红', DERIVED: '—', BRIEF: '基线红',
+  })
+  let claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[1], mode: 'auto', dirtyPaths: [] })
+  await acceptReport({ store, reportText: red('T-002', claim), config })
+  data = await store.load()
+  const repair = data.backlog.tasks.find(t => t.title.includes('修复基线失败'))
+  assert.ok(repair, '第 2 层任务的基线修复也要录入')
+  assert.match(data.backlog.tasks.find(t => t.id === 'T-002').deps, new RegExp(repair.id))
+  claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'auto', dirtyPaths: [] })
+  await acceptReport({ store, reportText: red('T-001', claim), config })
+  data = await store.load()
+  assert.equal(data.backlog.tasks.filter(t => t.title.includes('修复基线失败')).length, 1, '同一个红基线只录一条')
+  assert.match(data.backlog.tasks.find(t => t.id === 'T-001').deps, new RegExp(repair.id))
+  assert.ok(data.backlog.decisions.some(d => d.task === 'T-001' && d.question.includes(repair.id)), JSON.stringify(data.backlog.decisions))
+  await rm(dir, { recursive: true, force: true })
+}
+
+async function testVerifySignalsOrder() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await commit(dir, 'chore: init pool')
+  await mkdir(join(dir, 'src'), { recursive: true })
+  await mkdir(join(dir, 'ui'), { recursive: true })
+  await writeFile(join(dir, 'src/core.js'), 'v1\n')
+  await commit(dir, 'feat(core): T-001 core')
+  await writeFile(join(dir, 'ui/page.tsx'), 'v1\n')
+  await commit(dir, 'feat(ui): T-002 page')
+  await writeFile(join(dir, 'src/util.js'), 'v1\n')
+  await commit(dir, 'feat(core): T-003 util')
+  await writeFile(join(dir, 'src/core.js'), 'v2\n')
+  await commit(dir, 'fix(core): T-004 tweak core')
+  await commit(dir, 'docs(task): T-001 自动交付待验证')
+  const data = await store.load()
+  addTasks(data.backlog, [
+    { title: '核心', priority: 'P2', module: 'core', acceptance: 'x' },
+    { title: '页面', priority: 'P2', module: 'ui', acceptance: 'x' },
+    { title: '工具', priority: 'P2', module: 'core', acceptance: 'x' },
+    { title: '后续', priority: 'P2', module: 'core', acceptance: 'x' },
+  ])
+  for (const t of data.backlog.tasks) t.status = '待验证'
+  data.backlog.tasks[0].note = stampVerifyEntry(data.backlog.tasks[0].note, { steps: 'a', date: daysAgo(6) })
+  data.backlog.tasks[1].note = stampVerifyEntry(data.backlog.tasks[1].note, { steps: 'b', date: daysAgo(6) })
+  data.backlog.tasks[2].note = stampVerifyEntry(data.backlog.tasks[2].note, { steps: 'c', date: daysAgo(7) })
+  data.backlog.tasks[3].note = stampVerifyEntry(data.backlog.tasks[3].note, { steps: 'd', date: daysAgo(1) })
+  await store.saveBacklog(data.backlog)
+  const ctx = await buildSignalContext(store, { backlog: data.backlog, archived: data.archived, progressText: data.progress })
+  const s1 = await verifySignals(ctx, 'T-001')
+  assert.deepEqual(s1.later, ['T-004'], JSON.stringify(s1))
+  assert.equal(s1.tier, 3)
+  assert.equal((await verifySignals(ctx, 'T-002')).tier, 1)
+  assert.equal((await verifySignals(ctx, 'T-003')).tier, 2)
+  const timeout = await checkVerifyTimeout({ store })
+  assert.deepEqual(timeout.announced.map(a => a.task), ['T-002', 'T-003', 'T-001'], JSON.stringify(timeout.announced))
+  const after = await store.load()
+  assert.match(after.backlog.tasks.find(t => t.id === 'T-001').note, /后续迹象：✓ T-004 后来改过同批文件/)
+  assert.match(after.backlog.tasks.find(t => t.id === 'T-002').note, /后续迹象：无，用户可见改动，建议先看/)
+  const rows = describeVerifyRows(after.backlog)
+  assert.match(rows[0], /^T-002/, rows.join('\n'))
+  assert.match(rows.at(-1), /^T-001/, rows.join('\n'))
+  await rm(dir, { recursive: true, force: true })
+}
+
+async function testTaskTimeline() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '时间线任务', priority: 'P2', module: 'core', acceptance: 'x' }])
+  await store.saveBacklog(data.backlog)
+  await store.log('T-001 | DISPATCH | auto/git | worker=worker-T-001 | nonce=abcd1234')
+  await writeFile(join(dir, 'a.txt'), 'a\n')
+  await commit(dir, 'feat(core): T-001 do it')
+  await confirmTask(store, data.backlog, data.backlog.tasks[0], { conclusion: '确认', gate: 'PASS' })
+  const tools = createTools({ workingDirectory: { ensure: async () => dir } }, {})
+  const show = tools.find(t => t.name === 'task_show')
+  const res = await show.execute({ task_id: 't-1' }, {})
+  assert.match(res.text, /T-001 时间线（已归档）/)
+  assert.match(res.text, /DISPATCH/)
+  assert.match(res.text, /提交 [0-9a-f]{7} feat\(core\): T-001 do it/)
+  assert.match(res.text, /归档记录/)
+  await assert.rejects(() => show.execute({ task_id: 'T-099' }, {}), /现有 ID 范围：T-001 – T-001/)
+  await rm(dir, { recursive: true, force: true })
+}
+
 async function main() {  const tests = [
     ['backlog store + add + parse', testBacklogStore],
     ['verify tests + weakening audit', testVerifyAndWeakening],
@@ -997,6 +1221,12 @@ async function main() {  const tests = [
     ['通知：默认静默 / 开关 / 命令注入 / 去重 / 超时 / 主流程接线', testNotifyPolicy],
     ['看门狗：IDLE / SPIN / OK 三态 + WATCHDOG 行 + 状态建议', testWatchdogStates],
     ['run.log 事件：DISPATCH / WATCHDOG / DECIDED / REJECTED / ROLLBACK', testRunLogEvents],
+    ['答复路由：中文「通过」归档 / 过期通过跳过 / 进行中不被打回 / 归档重开', testDecisionRouting],
+    ['高风险：依赖段 / lock 文件变化才算，只改 script 不算', testRiskyDependencies],
+    ['测试改动标记：只新增不打标；改弱有说明只打标不挂待决策', testWeakeningMarkers],
+    ['基线修复：不受层级上限、查重复用 ID、写进依赖列', testBaselineRepairReuse],
+    ['后续迹象：LATER / 用户可见 / 排序与备注子句', testVerifySignalsOrder],
+    ['单任务时间线：已归档任务 / 未知 ID 给范围', testTaskTimeline],
   ]
   for (const [name, fn] of tests) {
     try {
