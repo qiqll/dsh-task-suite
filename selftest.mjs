@@ -12,6 +12,7 @@ import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requ
 import { currentWork } from './lib/tasks.js'
 import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState } from './lib/verifyflow.js'
 import { createTools } from './lib/tools.js'
+import { definitionHash, taskDefinition, acceptanceClause } from './lib/tasks.js'
 import { isPassAnswer, isRejectAnswer, routeDecision } from './lib/decide.js'
 import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged } from './lib/verify.js'
 import { weakeningExplained } from './lib/accept.js'
@@ -1227,6 +1228,110 @@ async function testTaskTimeline() {
   await rm(dir, { recursive: true, force: true })
 }
 
+
+async function testDefinitionFreeze() {
+  assert.equal(acceptanceClause('验收：bash t.sh；自动交付（2026-12-01）：commits abc；机器验收：PASS'), 'bash t.sh')
+  assert.equal(acceptanceClause('来源：x；自动交付：commits abc；机器验收：PASS'), '', '「机器验收：」不是验收标准')
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await commit(dir, 'chore: ignore task state')
+  const config = { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3, testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  let data = await store.load()
+  addTasks(data.backlog, [
+    { title: '被挪目标的任务', priority: 'P1', module: 'tests', acceptance: 'bash tests/run.sh 全部通过且覆盖空输入' },
+    { title: '先改标准再报失败', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh' },
+    { title: '正常重交付', priority: 'P2', module: 'core', acceptance: 'bash tests/run.sh' },
+  ])
+  await store.saveBacklog(data.backlog)
+  const done = (id, claim, sha, extra = {}) => reportBlock({
+    NONCE: claim.nonce, RESULT: 'DONE', TASK: id, START_SHA: claim.startSha, COMMITS: sha,
+    TEST_CMD: 'bash tests/run.sh tests', TEST_RESULT: '—', TEST_CHANGES: '仅新增 1 个用例', GATE: '—',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh',
+    DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: 'ok', ...extra,
+  })
+  const narrow = async (id, acceptance) => {
+    const b = (await store.load()).backlog
+    const t = b.tasks.find(x => x.id === id)
+    t.note = t.note.replace(/验收：[^；]*/, `验收：${acceptance}`)
+    await store.saveBacklog(b)
+  }
+
+  // 1) 派发时冻结：current 记指纹，worker prompt 带指纹
+  let claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'auto', dirtyPaths: [] })
+  assert.equal(claim.current.definition_hash, definitionHash(taskDefinition(data.backlog.tasks[0])))
+  assert.match(claim.prompt, new RegExp(`任务定义指纹：${claim.current.definition_hash}`))
+  // worker 把验收标准改窄，只动测试（本来满足自动验收规则 a）
+  await narrow('T-001', 'bash tests/run.sh 能跑')
+  await writeFile(join(dir, 'tests/test_new.py'), 'def test_new():\n    assert 1\n')
+  let sha = await commit(dir, 'test(tests): T-001 add')
+  let res = await acceptReport({ store, reportText: done('T-001', claim, sha), config })
+  assert.equal(res.status, '待验证', JSON.stringify(res))
+  assert.notEqual(res.action, 'auto_accept')
+  assert.ok(res.drift && res.drift.changed.some(c => c.field === '验收标准'), JSON.stringify(res.drift))
+  data = await store.load()
+  assert.ok(data.backlog.decisions.some(d => d.task === 'T-001' && /任务定义在派发后被改动/.test(d.question) && /覆盖空输入/.test(d.question)), JSON.stringify(data.backlog.decisions))
+  assert.match(data.backlog.tasks.find(t => t.id === 'T-001').note, /⚠ 任务定义派发后被改动：验收标准/)
+  assert.match(await readFile(store.runLogPath, 'utf8'), /T-001 \| DEFINITION_DRIFT \|/)
+
+  // 2) 先改标准再报失败：挂待决策，不会按改过的标准被重新派发
+  claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks.find(t => t.id === 'T-002'), mode: 'auto', dirtyPaths: [] })
+  await narrow('T-002', '随便')
+  res = await acceptReport({ store, rollback: false, config, reportText: reportBlock({
+    NONCE: claim.nonce, RESULT: 'FAILED', TASK: 'T-002', START_SHA: claim.startSha, COMMITS: '—', TEST_CMD: '—',
+    TEST_RESULT: '—', TEST_CHANGES: '—', GATE: '—', ACCEPTANCE: '—', ASSUMPTIONS: '—', DECISION: '—',
+    BLOCKER: '做不了', DERIVED: '—', BRIEF: 'x' }) })
+  data = await store.load()
+  assert.ok(data.backlog.decisions.some(d => d.task === 'T-002' && /任务定义在派发后被改动/.test(d.question)))
+  assert.notEqual(nextTask(data.backlog, data.archived).task?.id, 'T-002', '挂着定义改动的任务不能再派发')
+
+  // 3) 正常打回重交付：备注里的「机器验收：PASS」不会造成误报
+  claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks.find(t => t.id === 'T-003'), mode: 'manual', dirtyPaths: [] })
+  await writeFile(join(dir, 'f3.txt'), 'v1\n')
+  sha = await commit(dir, 'feat(core): T-003 v1')
+  res = await acceptReport({ store, reportText: done('T-003', claim, sha, { CHANGES: 'f3.txt' }), config })
+  assert.equal(res.drift, null)
+  data = await store.load()
+  assert.match(data.backlog.tasks.find(t => t.id === 'T-003').note, /机器验收：PASS/)
+  await routeDecision(store, data.backlog, 'T-003', '打回：文案再改改')
+  data = await store.load()
+  claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks.find(t => t.id === 'T-003'), mode: 'manual', dirtyPaths: [] })
+  assert.match(claim.prompt, /验收标准：bash tests\/run\.sh/)
+  await writeFile(join(dir, 'f3.txt'), 'v2\n')
+  sha = await commit(dir, 'feat(core): T-003 v2')
+  res = await acceptReport({ store, reportText: done('T-003', claim, sha, { CHANGES: 'f3.txt' }), config })
+  assert.equal(res.drift, null, JSON.stringify(res.drift))
+  assert.equal(res.status, '待验证')
+
+  // 4) 旧版本留下的 current（没有指纹）不做比对
+  const { definitionDrift } = await import('./lib/tasks.js')
+  assert.equal(definitionDrift({ task: 'T-009' }, { title: 'x', note: '验收：y' }), null)
+  await rm(dir, { recursive: true, force: true })
+}
+
+async function testDefinitionFreezeFileMode() {
+  const dir = await makePlainDir()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '非 git 任务', priority: 'P2', module: 'core', acceptance: 'bash tests/run.sh 两项通过' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  assert.equal(claim.mode, 'file')
+  // 快照比对会跳过任务池目录，所以这里只能靠指纹发现
+  const b = (await store.load()).backlog
+  b.tasks[0].title = '非 git 任务（简化版）'
+  await store.saveBacklog(b)
+  await writeFile(join(dir, 'feature.txt'), 'x\n')
+  const res = await acceptReport({ store, config: { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }, reportText: reportBlock({
+    NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: '—', CHANGES: 'feature.txt',
+    TEST_CMD: 'bash tests/run.sh', TEST_RESULT: '—', TEST_CHANGES: '—', GATE: '—', ACCEPTANCE: 'x（来源：backlog）',
+    ASSUMPTIONS: '—', VERIFY: 'cat feature.txt', DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: 'ok' }) })
+  assert.equal(res.status, '待验证', JSON.stringify(res))
+  assert.ok(res.drift && res.drift.changed.some(c => c.field === '标题'), JSON.stringify(res.drift))
+  await rm(dir, { recursive: true, force: true })
+}
+
 async function main() {  const tests = [
     ['backlog store + add + parse', testBacklogStore],
     ['verify tests + weakening audit', testVerifyAndWeakening],
@@ -1252,6 +1357,8 @@ async function main() {  const tests = [
     ['基线修复：不受层级上限、查重复用 ID、写进依赖列', testBaselineRepairReuse],
     ['后续迹象：LATER / 用户可见 / 排序与备注子句', testVerifySignalsOrder],
     ['单任务时间线：已归档任务 / 未知 ID 给范围', testTaskTimeline],
+    ['任务定义冻结：挪目标转待决策 / 先改再报失败不再派发 / 重交付不误报 / 旧 current 兼容', testDefinitionFreeze],
+    ['任务定义冻结：文件快照模式也能发现', testDefinitionFreezeFileMode],
   ]
   for (const [name, fn] of tests) {
     try {
