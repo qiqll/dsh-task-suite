@@ -723,6 +723,69 @@ async function testRedGreenAmbiguousFlow() {
   await rm(dir2, { recursive: true, force: true })
 }
 
+/**
+ * T-031：歧义路径的计数 / 状态 / 文档三处口径一致。
+ * - 首次歧义写「自动失败×N」时同步计一次无进展，循环 / 看门狗才看得到这次停摆；
+ * - 第二次不再转「待决策」，按 task-admin 写的 `FAIL_NOT_RED` 记失败（累计两次 → 阻塞并登记人工阻塞）。
+ */
+async function testRedGreenAmbiguousNoProgress() {
+  const config = { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3, testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  const dir = await makeAmbiguousBase()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await startLoop({ store, config, max: 5, hours: 8 })
+  let data = await store.load()
+  addTasks(data.backlog, [{ title: '红转绿歧义计无进展', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh .', note: '验收方式：红转绿' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const sha = await applyAmbiguousDelivery(dir)
+  const res = await acceptReport({
+    store, config,
+    reportText: reportBlock({
+      NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: sha,
+      CHANGES: 'src/value.js tests/one.test.mjs tests/two.test.mjs tests/old.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+      TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+      TEST_CHANGES: '—', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh .（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh .',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '首次歧义。',
+    }),
+  })
+  assert.equal(res.status, '待决策', JSON.stringify(res))
+  assert.equal((await store.readSession()).noprog, 1, '首次歧义记了自动失败就必须同时计一次无进展')
+  data = await store.load()
+  assert.match(data.backlog.tasks[0].note, /自动失败×1/)
+  await rm(dir, { recursive: true, force: true })
+
+  // 第二次：已经给过一次机会 → 按 FAIL_NOT_RED 记失败（自动失败×2 → 阻塞），与 task-admin 写的失败态一致。
+  const dir2 = await makeAmbiguousBase()
+  const store2 = new TaskStore(dir2, { stateDir: '.dsh/tasks' })
+  await store2.init()
+  await startLoop({ store: store2, config, max: 5, hours: 8 })
+  data = await store2.load()
+  addTasks(data.backlog, [{ title: '红转绿歧义再来', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh .', note: '验收方式：红转绿；自动失败×1：上次无法判定；先红后绿待决策（2026-01-01）：上次无法判定' }])
+  await store2.saveBacklog(data.backlog)
+  const claim2 = await claimTask({ store: store2, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const sha2 = await applyAmbiguousDelivery(dir2)
+  const res2 = await acceptReport({
+    store: store2, config,
+    reportText: reportBlock({
+      NONCE: claim2.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim2.startSha, COMMITS: sha2,
+      CHANGES: 'src/value.js tests/one.test.mjs tests/two.test.mjs tests/old.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+      TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+      TEST_CHANGES: '—', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh .（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh .',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '第二次歧义。',
+    }),
+  })
+  assert.equal(res2.status, '阻塞', '第二次歧义按 FAIL_NOT_RED 记失败，累计两次转阻塞')
+  assert.equal(res2.action, 'retry_or_stop', JSON.stringify(res2))
+  assert.equal((await store2.readSession()).noprog, 1, '第二次歧义同样计一次无进展')
+  const after2 = await store2.load()
+  assert.match(after2.backlog.tasks[0].note, /自动失败×2/)
+  assert.ok(after2.backlog.blockers.some(b => b.task === 'T-001' && /连续验收失败 2 次/.test(b.desc)), JSON.stringify(after2.backlog.blockers))
+  await rm(dir2, { recursive: true, force: true })
+}
+
 /** 第 4 轮第 6 条：TEST_CMD 里当参数传的源码不能被 overlay 进基线。 */
 async function testRedGreenEntryOnlyOverlay() {
   const dir = await makeRedGreenProject()
@@ -2713,6 +2776,7 @@ async function main() {  const tests = [
     ['先红后绿：失败 id 解析边界（空格路径 / 用例名含 - / setup ERROR）', testParseFailureEdges],
     ['先红后绿：文件级失败不算归因，既有文件级失败不拖成待决策', testRedGreenFileLevel],
     ['先红后绿：无法归因不跳门禁、计自动失败且只给一次机会', testRedGreenAmbiguousFlow],
+    ['先红后绿：歧义计无进展，第二次按 FAIL_NOT_RED 转阻塞（与文档一致）', testRedGreenAmbiguousNoProgress],
     ['先红后绿：TEST_CMD 只 overlay 入口脚本，不 overlay 参数里的源码', testRedGreenEntryOnlyOverlay],
     ['先红后绿：参数位带 shebang 的源码也不 overlay（真回归判 PASS，天然会过判 FAIL_NOT_RED）', testRedGreenShebangArgNotOverlay],
     ['先红后绿：文件快照模式同样核对', testRedGreenFileMode],
