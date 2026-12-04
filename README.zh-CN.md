@@ -302,6 +302,11 @@ BRIEF:
 | `snapshotMaxBytes` | `536870912` | 单次快照体积上限（512MB） |
 | `snapshotMaxFiles` | `20000` | 单次快照文件数上限 |
 | `snapshotKeep` | `10` | 保留最近多少份快照 |
+| `watchdog` | `true` | worker 停滞看门狗开关 |
+| `watchdogIdleMin` | `30` | 输出多少分钟不增长判 `IDLE` |
+| `watchdogSpinMin` | `60` | 多少分钟无新提交/文件变化判 `SPIN` |
+| `watchdogNudgeGraceMin` | `40` | `IDLE` 超出阈值多少分钟后升级为「建议停止」 |
+| `watchdogAutoStopMin` | `0` | 卡住多少分钟后给「该自动停」（0 = 只建议） |
 
 ## 与 Claude 版的差异
 

@@ -4,11 +4,11 @@ import { join } from 'node:path'
 import assert from 'node:assert'
 import { access } from 'node:fs/promises'
 import { runProcess, gitText, shellQuote } from './lib/util.js'
-import { TaskStore } from './lib/store.js'
+import { TaskStore, normalizeConfig } from './lib/store.js'
 import { addTasks, nextTask, claimTask, buildStatusReport, confirmTask, staleMs } from './lib/tasks.js'
 import { acceptReport } from './lib/accept.js'
 import { verifyTests, checkTestWeakening, parseFailures } from './lib/verify.js'
-import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog } from './lib/loop.js'
+import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog, watchdogThresholds, watchdogAdvisory } from './lib/loop.js'
 import { currentWork } from './lib/tasks.js'
 import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState } from './lib/verifyflow.js'
 import { createTools } from './lib/tools.js'
@@ -1606,6 +1606,73 @@ async function testWatchdogStates() {
   await rm(dir, { recursive: true, force: true })
 }
 
+// 看门狗 nudge → 建议停止 的宽限可配置：watchdogNudgeGraceMin（默认 40，替代写死的 40 分钟）。
+async function testWatchdogNudgeGrace() {
+  // 阈值与配置归一化：默认 40，非正数 / 非数字回落默认。
+  assert.equal(watchdogThresholds({}).nudgeGraceMin, 40)
+  assert.equal(watchdogThresholds({ watchdogNudgeGraceMin: 10 }).nudgeGraceMin, 10)
+  assert.equal(watchdogThresholds({ watchdogNudgeGraceMin: 0 }).nudgeGraceMin, 40)
+  assert.equal(watchdogThresholds({ watchdogNudgeGraceMin: 'abc' }).nudgeGraceMin, 40)
+  assert.equal(normalizeConfig({}).watchdogNudgeGraceMin, 40)
+  assert.equal(normalizeConfig({ watchdogNudgeGraceMin: 10 }).watchdogNudgeGraceMin, 10)
+  assert.equal(normalizeConfig({ watchdogNudgeGraceMin: 0 }).watchdogNudgeGraceMin, 40)
+
+  const base = {
+    task: 'T-001', title: '宽限任务', phase: 'running', nonce: '12345678', worker: 'worker-T-001',
+    verdict: 'IDLE', stuckMin: 0, outMin: 40, treeMin: 5,
+  }
+  // 未配置：idle 30 + 宽限 40 = 70 分钟才升级；40 分钟仍只建议 nudge。
+  const def = watchdogAdvisory(base, watchdogThresholds({}))
+  assert.equal(def.graceMin, 40)
+  assert.equal(def.suggestion, '建议 nudge')
+  assert.doesNotMatch(def.text, /已超出阈值/)
+  // 配置 10：30 + 10 = 40 分钟即建议停止；39 分钟还只 nudge。
+  const fast = watchdogThresholds({ watchdogNudgeGraceMin: 10 })
+  const at39 = watchdogAdvisory({ ...base, outMin: 39 }, fast)
+  assert.equal(at39.suggestion, '建议 nudge')
+  assert.doesNotMatch(at39.text, /已超出阈值/)
+  assert.match(at39.text, /下一轮给「建议停止」/)
+  const at40 = watchdogAdvisory({ ...base, outMin: 40 }, fast)
+  assert.equal(at40.graceMin, 10)
+  assert.equal(at40.suggestion, '建议停止')
+  assert.match(at40.text, /已超出阈值 10 分钟/)
+  assert.match(at40.text, /建议停止/)
+  // 宽限叠加在 idleMin 上：阈值 20 + 宽限 10 → 30 分钟升级。
+  const low = watchdogAdvisory({ ...base, outMin: 30 }, watchdogThresholds({ watchdogIdleMin: 20, watchdogNudgeGraceMin: 10 }))
+  assert.equal(low.suggestion, '建议停止')
+  assert.match(low.text, /已超出阈值 10 分钟/)
+
+  // 集成：inspectWatchdog 从 config 读到宽限。同一条「45 分钟无输出」的 IDLE，
+  // 配置 10 时建议停止，缺省 40 时只建议 nudge。
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks', watchdogIdleMin: 30, watchdogNudgeGraceMin: 10 })
+  await store.init()
+  await commit(dir, 'chore: task state ignore')
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '宽限看门狗任务', priority: 'P2', module: 'core', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const config = { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3, watchdogIdleMin: 30, watchdogSpinMin: 60 }
+  await startLoop({ store, config, max: 5, hours: 8 })
+  await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'auto', dirtyPaths: [] })
+  const now = Date.now()
+  const stale = new Date(now - 45 * 60000)
+  await store.writeCurrent({ ...(await store.readCurrent()), started: now - 120 * 60000 })
+  const rawLog = await readFile(store.runLogPath, 'utf8')
+  await writeFile(store.runLogPath, rawLog.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z/gm, stale.toISOString()))
+  const fastWd = await inspectWatchdog({ store, config: { ...config, watchdogNudgeGraceMin: 10 }, nowMs: now })
+  assert.equal(fastWd.verdict, 'IDLE', JSON.stringify(fastWd))
+  assert.equal(fastWd.outMin, 45)
+  assert.equal(fastWd.nudgeGraceMin, 10)
+  assert.equal(fastWd.advisory.suggestion, '建议停止')
+  assert.match(fastWd.advisory.text, /已超出阈值 10 分钟/)
+  const defWd = await inspectWatchdog({ store, config, nowMs: now })
+  assert.equal(defWd.verdict, 'IDLE')
+  assert.equal(defWd.nudgeGraceMin, 40)
+  assert.equal(defWd.advisory.suggestion, '建议 nudge')
+  assert.doesNotMatch(defWd.advisory.text, /已超出阈值/)
+  await rm(dir, { recursive: true, force: true })
+}
+
 async function testRunLogEvents() {
   const dir = await makeRepo()
   const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
@@ -2303,6 +2370,7 @@ async function main() {  const tests = [
     ['打回已归档任务：重开', testRejectReopenArchived],
     ['通知：默认静默 / 开关 / 命令注入 / 去重 / 超时 / 主流程接线', testNotifyPolicy],
     ['看门狗：IDLE / SPIN / OK 三态 + WATCHDOG 行 + 状态建议', testWatchdogStates],
+    ['看门狗：nudge→建议停止 宽限 watchdogNudgeGraceMin 可配置（默认 40）', testWatchdogNudgeGrace],
     ['run.log 事件：DISPATCH / WATCHDOG / DECIDED / REJECTED / ROLLBACK', testRunLogEvents],
     ['答复路由：中文「通过」归档 / 过期通过跳过 / 进行中不被打回 / 归档重开', testDecisionRouting],
     ['高风险：依赖段 / lock 文件变化才算，只改 script 不算', testRiskyDependencies],

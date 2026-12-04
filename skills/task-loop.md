@@ -62,7 +62,7 @@
 | `fix_test_cmd` | 把 TEST_CMD 不合规原因用 `send_message` 发回同一 worker，让它重给合规命令并重跑。 |
 | `retry_or_stop` | 失败已记录。失败 1 次且任务回到待开始 → tick 会重派（带失败原因）；连续 2 次已自动改「阻塞」→ 报给需求方，不要硬试。 |
 
-**硬超时与看门狗**：单任务超过 `taskStaleMinutes`（默认 180 分钟）判定 stale；看门狗 `IDLE`/`SPIN` 从首次命中起卡满 `watchdogAutoStopMin`（默认 0 = 只建议）时，返回文本会明确写「该自动停」，照它执行并 halt 记断点。
+**硬超时与看门狗**：单任务超过 `taskStaleMinutes`（默认 180 分钟）判定 stale；看门狗 `IDLE` 在输出停摆超过 `watchdogIdleMin + watchdogNudgeGraceMin`（默认 30+40 分钟）后升级为「建议停止」；`IDLE`/`SPIN` 从首次命中起卡满 `watchdogAutoStopMin`（默认 0 = 只建议）时，返回文本会明确写「该自动停」，照它执行并 halt 记断点。
 
 **先分辨是不是基础设施中断**：worker 因 API 错误 / 连接重置 / 限流等平台原因停下、没交报告，不算任务失败——先 `task_audit start_sha=<current.start_sha> task_id=<ID>` 核对提交与遗留文件，再用 `send_message` 让同一个 worker 从断点续做（同一 nonce），每个任务最多续 2 次；第 3 次仍中断才按 FAILED（无报告）`task_accept`。worker 已不可续（会话结束）时直接按 FAILED 处理。
 | `halt` | 验收区间出现非本任务提交，工作区独占被打破：停止派发，把提交列表贴给需求方，等人工。 |
@@ -96,7 +96,7 @@ worker 运行期间你**只写** inbox 与 auto 状态，不改 backlog / dev-pl
 ## F. 运行时增强（通知 / 看门狗 / 事件）
 
 - **通知**：任务进入「待决策 / 待验证 / 阻塞」和循环停止时各发一次。默认**静默**，`TASK_NOTIFY=on` 才发、`TASK_NOTIFY=off` 关；`TASK_NOTIFY_CMD` 换成任意命令（`sh -c`，标题/文案作为 $1/$2，默认 10 秒超时）；macOS 用 `osascript`，Linux 用 `notify-send`，其他平台 no-op。同一事件 + 任务 ID 600 秒内只发一次（`TASK_NOTIFY_DEDUPE_SEC` 可调）。文案 ≤100 字，附 `dsh-task -d <ID> "…"` 回复命令；失败只在 run.log 写 `NOTIFY | WARN`，不影响循环。通知由 `task_accept`（待决策/待验证/阻塞）与 `task_loop stop|halt` 触发。
-- **看门狗（只读，默认开）**：心跳比较 worker 输出（`current.output`；没有就用 `run.log` 里最后一条非看门狗事件时间）与仓库时间（新提交 / 非开工脏文件改动）。`IDLE`＝输出 30 分钟无增长；`SPIN`＝输出在长但 60 分钟无新提交/文件变化。命中时 run.log 记 `WATCHDOG`（判定、时长、最近活动），并在 tick 与 `task_status` 文本里给「建议 nudge / 建议停止」。阈值 `watchdogIdleMin` / `watchdogSpinMin`（默认 30/60），`watchdog=false` 可关。`review_pending` 不检测。**插件不会替你去催 worker**：需要时你自己用平台工具处理，停 worker 用 `interrupt_agent`。
+- **看门狗（只读，默认开）**：心跳比较 worker 输出（`current.output`；没有就用 `run.log` 里最后一条非看门狗事件时间）与仓库时间（新提交 / 非开工脏文件改动）。`IDLE`＝输出 30 分钟无增长；`SPIN`＝输出在长但 60 分钟无新提交/文件变化。命中时 run.log 记 `WATCHDOG`（判定、时长、最近活动），并在 tick 与 `task_status` 文本里给「建议 nudge / 建议停止」。阈值 `watchdogIdleMin` / `watchdogSpinMin`（默认 30/60），`watchdog=false` 可关；`IDLE` 超出阈值多久从「建议 nudge」升级为「建议停止」由 `watchdogNudgeGraceMin` 控制（默认 40 分钟）。`review_pending` 不检测。**插件不会替你去催 worker**：需要时你自己用平台工具处理，停 worker 用 `interrupt_agent`。
 - **run.log 事件**：`DISPATCH`（claim 派发）、`WATCHDOG`、`DECIDED`（task_answer / inbox 答复）、`REJECTED`（task_reject / 打回）、`ROLLBACK`（task_accept rollback 真实回滚）五类，行格式与 `TIMEOUT_PASS` 等一致（`时间 | 任务 | 事件 | 细节`），旧日志照常可读。
 
 ## 边界（硬约束）

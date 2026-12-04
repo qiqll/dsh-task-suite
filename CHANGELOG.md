@@ -2,6 +2,16 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## Unreleased
+
+### Added
+
+- **看门狗 nudge→建议停止的宽限可配置**：新增 `watchdogNudgeGraceMin`（默认 40 分钟，替代写死的 40）。`IDLE` 时输出停摆超过 `watchdogIdleMin + watchdogNudgeGraceMin` 就给出「建议停止」与停机步骤，未到仍只建议 nudge；写 0 / 非数字回落默认 40。
+
+### Fixed
+
+- `IDLE` 已超过宽限期时，`WATCHDOG` 行与 `task_status` 返回的建议由「建议 nudge，仍无输出则建议停止」改为「建议停止」，与同一段文本里的停机步骤一致。
+
 ## 1.2.3 — 2026-12-04
 
 回应 dev.to 读者反馈：验收标准派发后被改窄、证据在本仓库之外、卡住的 worker 吃掉夜间预算。

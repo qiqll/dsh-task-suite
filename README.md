@@ -301,6 +301,11 @@ Override in `cordis.patch.yml` under `config`:
 | `snapshotMaxBytes` | `536870912` | Snapshot size cap (512 MB) |
 | `snapshotMaxFiles` | `20000` | Snapshot file-count cap |
 | `snapshotKeep` | `10` | Number of recent snapshots to keep |
+| `watchdog` | `true` | Stall watchdog master switch |
+| `watchdogIdleMin` | `30` | Minutes without output growth before `IDLE` |
+| `watchdogSpinMin` | `60` | Minutes without commits/file changes before `SPIN` |
+| `watchdogNudgeGraceMin` | `40` | Extra minutes past the threshold before advising "stop" on `IDLE` |
+| `watchdogAutoStopMin` | `0` | Minutes stuck before "should auto-stop" (0 = advise only) |
 
 ## Differences from the Claude version
 
