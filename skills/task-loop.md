@@ -94,7 +94,9 @@ worker 运行期间你**只写** inbox 与 auto 状态，不改 backlog / dev-pl
 - `task_loop action=stop reason=…`（写 STOP、session.active=false、run.log 记 STOP）。
 - 给需求方总结：本次交付列表、**待决策清单（问题 + 选项）**、阻塞清单、待验证数、失败留存（`refs/task-failed/*`）。
 - STOP 文件保留到下次 `task_loop action=start`。
-- 心跳：DSH 没有内建 cron。需要无人值守时可调用 `schedule_create` 投递「检查任务池并 tick」的提醒（例如每 20 分钟），停机时 `schedule_delete`。没有日程也可以完全靠 worker 完成通知驱动。
+- 心跳：DSH 没有内建 cron。需要无人值守时可调用 `schedule_create` 投递提醒（例如每 20 分钟），停机时 `schedule_delete`。没有日程也可以完全靠 worker 完成通知驱动。
+  - 提醒的 prompt 用「运行 `dsh-task --tick-check`；输出 `NOOP` 只回一个点，否则加载 skill `task-loop` 继续」：`--tick-check` 纯读、只输出一行 `NOOP` 或 `ACT:<原因>`，绝大多数心跳不必加载本 skill、也不读一堆状态，只花几十个 token。
+  - `ACT` 的原因按调度顺序给出：停机条件（STOP / 交付上限 / 时长 / 无进展）、inbox 未合并、worker 已交付待验收 / 已验收待收尾 / 被叫停、看门狗告警 / 硬超时、待验证到期、有待派发任务、循环未运行。看到 `ACT` 就按本 skill 的「一轮 tick」走：`task_loop action=tick`（循环没启动则先 `start`）。
 
 ## F. 运行时增强（通知 / 看门狗 / 事件）
 

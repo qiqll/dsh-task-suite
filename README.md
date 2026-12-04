@@ -319,7 +319,9 @@ Override in `cordis.patch.yml` under `config`:
 
 - The state directory is `.dsh/tasks/` (DSH runtime state), not `.claude/`.
 - Scheduling uses DSH's `subagent` tool; there is no built-in heartbeat/cron, so long loops can use
-  `schedule_create` to remind the lead session to `tick`.
+  `schedule_create` as a reminder. Have the reminder run `dsh-task --tick-check`: it prints one line,
+  `NOOP` (nothing to do — reply with a single dot) or `ACT:<reason>` (worker delivered / inbox pending /
+  verify due / watchdog alert / loop not running), and only `ACT` needs the `task-loop` skill loaded.
 - Machine acceptance is a Node rewrite of the original `verify_tests.sh` / `check_test_weakening.sh`, with the same verdicts.
 - Adds a read-only Web panel; `backlog.md` remains the single source of truth.
 

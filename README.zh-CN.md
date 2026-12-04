@@ -318,7 +318,9 @@ BRIEF:
 
 - 状态目录是 `.dsh/tasks/`（DSH 独立运行态），不是 `.claude/`。
 - 调度用 DSH 的 `subagent` 工具；没有内置心跳/cron，长循环可用
-  `schedule_create` 定时提醒主会话 `tick`。
+  `schedule_create` 定时提醒。提醒里跑 `dsh-task --tick-check`：它只输出一行 `NOOP`
+  （无事可做，回一个点即可）或 `ACT:<原因>`（worker 待验收 / inbox 未合并 / 待验证到期 /
+  看门狗告警 / 循环未运行…），只有 `ACT` 才需要加载 skill `task-loop`。
 - 机器验收在原 `verify_tests.sh` / `check_test_weakening.sh` 的基础上重写为
   Node 实现，判定口径保持一致。
 - 提供只读 Web 面板；`backlog.md` 仍是任务池的唯一事实来源。
