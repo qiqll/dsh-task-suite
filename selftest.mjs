@@ -1914,6 +1914,93 @@ async function testRunLogEvents() {
 }
 
 
+/** T-028：派发时把定义指纹写进返回与 run.log；task_accept 不传参也能按派发时指纹验收。 */
+async function testDispatchDefinitionHash() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await commit(dir, 'chore: task state ignore')
+  const config = { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3, testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  await startLoop({ store, config, max: 5, hours: 8 })
+  let data = await store.load()
+  addTasks(data.backlog, [
+    { title: '指纹派发', priority: 'P1', module: '调度', acceptance: 'bash tests/run.sh' },
+    { title: '指纹防伪', priority: 'P1', module: '调度', acceptance: 'bash tests/run.sh' },
+    { title: '重启兜底', priority: 'P1', module: '调度', acceptance: 'bash tests/run.sh' },
+    { title: '单步认领', priority: 'P1', module: '调度', acceptance: 'bash tests/run.sh' },
+  ])
+  await store.saveBacklog(data.backlog)
+  const tools = createTools({ workingDirectory: { ensure: async () => dir } }, config)
+  const accept = tools.find(t => t.name === 'task_accept')
+  const decisionReport = (id, claim) => reportBlock({
+    NONCE: claim.nonce, RESULT: 'NEEDS_DECISION', TASK: id, START_SHA: claim.start_sha,
+    COMMITS: '—', TEST_CMD: '—', TEST_RESULT: '—', TEST_CHANGES: '—', GATE: '—',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—',
+    DECISION: '选 A 还是 B / A（推荐）A / B B', BLOCKER: '—', DERIVED: '—', BRIEF: '需要拍板。',
+  })
+
+  // 1) tick 派发：返回与 run.log 都带派发时的定义指纹，worker prompt 不带
+  const tick = await loopTick({ store, config })
+  assert.equal(tick.action, 'dispatch')
+  let cur = await store.readCurrent()
+  assert.match(cur.definition_hash, /^[0-9a-f]{16}$/)
+  assert.equal(tick.definition_hash, cur.definition_hash)
+  assert.equal(tick.current.definition_hash, cur.definition_hash)
+  assert.ok(tick.text.includes(cur.definition_hash), tick.text)
+  assert.ok(!tick.worker_prompt.includes(cur.definition_hash), 'prompt 不把指纹暴露给 worker')
+  let log = await readFile(store.runLogPath, 'utf8')
+  assert.match(log, new RegExp(`T-001 \\| DISPATCH \\| auto/git \\| worker=worker-T-001 \\| nonce=${cur.nonce} \\| start=[0-9a-f]+ \\| def=${cur.definition_hash}`))
+
+  // 2) 不传 definition_hash：按进程内派发时冻结的副本验收（不再白拒一次）
+  let res = await accept.execute({ report: decisionReport('T-001', cur) }, {})
+  assert.notEqual(res.data.code, 'DEFINITION_HASH_REQUIRED', res.text)
+  assert.equal(res.data.definition_hash_source, 'memory')
+  assert.equal(res.data.status, '待决策')
+
+  // 3) 指纹照样防伪：改窄验收标准 + 伪造 current.json，不传参也拦住
+  const tick2 = await loopTick({ store, config })
+  assert.equal(tick2.action, 'dispatch', JSON.stringify(tick2))
+  assert.equal(tick2.task.id, 'T-002')
+  cur = await store.readCurrent()
+  const b = (await store.load()).backlog
+  b.tasks.find(t => t.id === 'T-002').note = '验收：能跑就行'
+  await store.saveBacklog(b)
+  const forged = taskDefinition(b.tasks.find(t => t.id === 'T-002'))
+  await store.writeCurrent({ ...cur, definition: forged, definition_hash: definitionHash(forged) })
+  res = await accept.execute({ report: decisionReport('T-002', cur) }, {})
+  assert.equal(res.data.definition_hash_source, 'memory')
+  assert.equal(res.data.status, '待决策')
+  data = await store.load()
+  const t2 = data.backlog.decisions.find(d => d.task === 'T-002' && /任务定义在派发后被改动/.test(d.question))
+  assert.ok(t2, JSON.stringify(data.backlog.decisions))
+  assert.match(t2.options, /无法自动恢复/, '指纹记录本身被改过时不自动恢复，等人核对')
+  assert.match(data.backlog.tasks.find(t => t.id === 'T-002').note, /验收：能跑就行/, '不静默改回，保留现场')
+  assert.match(await readFile(store.runLogPath, 'utf8'), /T-002 \| DEFINITION_DRIFT \|/)
+
+  // 4) 插件进程重启（内存副本丢失）后不传参拒绝验收；显式传回指纹可继续
+  const tick3 = await loopTick({ store, config })
+  assert.equal(tick3.action, 'dispatch', JSON.stringify(tick3))
+  assert.equal(tick3.task.id, 'T-003')
+  cur = await store.readCurrent()
+  _clearFrozenDefinitions()
+  res = await accept.execute({ report: decisionReport('T-003', cur) }, {})
+  assert.equal(res.data.code, 'DEFINITION_HASH_REQUIRED')
+  assert.match(res.text, /重新派发/)
+  assert.equal((await store.readCurrent()).phase, 'running', '拒绝验收不改任务状态')
+  res = await accept.execute({ report: decisionReport('T-003', cur), definition_hash: tick3.definition_hash }, {})
+  assert.equal(res.data.definition_hash_source, 'dispatcher')
+  assert.equal(res.data.status, '待决策')
+
+  // 5) task_pick 单步派发也返回定义指纹并写进 run.log
+  const pick = tools.find(t => t.name === 'task_pick')
+  const picked = await pick.execute({ task_id: 'T-004' }, {})
+  assert.match(picked.data.definition_hash, /^[0-9a-f]{16}$/)
+  log = await readFile(store.runLogPath, 'utf8')
+  assert.match(log, new RegExp(`T-004 \\| DISPATCH \\| pick/git \\| worker=worker-T-004 \\| nonce=[0-9a-f]{8} \\| def=${picked.data.definition_hash}`))
+  _clearFrozenDefinitions()
+  await rm(dir, { recursive: true, force: true })
+}
+
 async function testDecisionRouting() {
   // JS 的 \b 接不上中文：「通过」必须按通过处理，不能被当成打回。
   for (const t of ['通过', '通过，可以合入', '通过，没有问题', '没问题', '确认', 'OK', 'LGTM', '可以', '好的 👍']) assert.ok(isPassAnswer(t), t)
@@ -2550,6 +2637,7 @@ async function main() {  const tests = [
     ['看门狗：IDLE / SPIN / OK 三态 + WATCHDOG 行 + 状态建议', testWatchdogStates],
     ['看门狗：nudge→建议停止 宽限 watchdogNudgeGraceMin 可配置（默认 40）', testWatchdogNudgeGrace],
     ['run.log 事件：DISPATCH / WATCHDOG / DECIDED / REJECTED / ROLLBACK', testRunLogEvents],
+    ['定义指纹：派发返回 / run.log 带 definition_hash，验收不传参按派发时指纹兜底', testDispatchDefinitionHash],
     ['答复路由：中文「通过」归档 / 过期通过跳过 / 进行中不被打回 / 归档重开', testDecisionRouting],
     ['高风险：依赖段 / lock 文件变化才算，只改 script 不算', testRiskyDependencies],
     ['测试改动标记：只新增不打标；改弱有说明只打标不挂待决策', testWeakeningMarkers],
