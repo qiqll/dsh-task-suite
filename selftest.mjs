@@ -12,7 +12,7 @@ import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requ
 import { currentWork } from './lib/tasks.js'
 import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState } from './lib/verifyflow.js'
 import { createTools } from './lib/tools.js'
-import { definitionHash, definitionHashV1, definitionHashV2, taskDefinition, acceptanceClause, _clearFrozenDefinitions, definitionDrift, restoreDefinition, frozenRedGreen, redGreenMode } from './lib/tasks.js'
+import { definitionHash, definitionHashV1, definitionHashV2, taskDefinition, acceptanceClause, _clearFrozenDefinitions, definitionDrift, restoreDefinition, frozenRedGreen, redGreenMode, claimRecordedDefinitionHash } from './lib/tasks.js'
 import { isPassAnswer, isRejectAnswer, routeDecision } from './lib/decide.js'
 import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged } from './lib/verify.js'
 import { weakeningExplained } from './lib/accept.js'
@@ -854,6 +854,69 @@ async function testRedGreenDefinitionFrozen() {
   assert.notEqual(downgraded.action, 'auto_accept', JSON.stringify(downgraded))
   assert.ok(downgraded.drift?.tampered, JSON.stringify(downgraded.drift))
   assert.match(downgraded.drift.reason, /指纹|降级/)
+  await store.clearCurrent()
+  await rm(dir, { recursive: true, force: true })
+}
+
+/**
+ * T-029：重启后把 current.json 降级成 v1 形状（删 def_v / definition / definition_hash）并删掉备注里的
+ * 「验收方式：红转绿」。不能因为「没有指纹 = 旧版记录」就返回 null —— 否则删几个 JSON 字段就能把先红后绿
+ * 门禁静默关掉。派发日志里同一 nonce 的 CLAIM 行留着派发时的指纹，据此判篡改并挂起，不自动验收。
+ */
+async function testRedGreenLegacyDowngrade() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await commit(dir, 'chore: init')
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  let data = await store.load()
+  addTasks(data.backlog, [{ title: '红转绿降级', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh', note: '验收方式：红转绿' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'auto', dirtyPaths: [] })
+  assert.equal(claim.current.definition.redGreen, true)
+  assert.match(claim.current.definition_hash, /^[0-9a-f]{16}$/)
+  const dispatchedHash = claim.current.definition_hash
+
+  // 模拟插件重启：进程内存里的冻结副本没了，只剩 worker 能改的文件。
+  _clearFrozenDefinitions()
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  const sha = await commit(dir, 'test(core): T-001 trivial test')
+  const cur = await store.readCurrent()
+  const legacy = { ...cur }
+  delete legacy.def_v
+  delete legacy.definition
+  delete legacy.definition_hash
+  await store.writeCurrent(legacy)
+  const b = (await store.load()).backlog
+  b.tasks[0].note = b.tasks[0].note.replace(/；?验收方式：红转绿/, '')
+  await store.saveBacklog(b)
+  assert.doesNotMatch((await store.load()).backlog.tasks[0].note, /红转绿/, '备注标记已删掉')
+
+  // 派发日志是唯一留下的锚点：它证明这次派发写过指纹。
+  assert.equal(await claimRecordedDefinitionHash(store, legacy), dispatchedHash)
+  assert.equal(await claimRecordedDefinitionHash(store, { ...legacy, nonce: 'deadbeef' }), dispatchedHash, '连 nonce 一起改也绕不过去')
+  assert.equal(await claimRecordedDefinitionHash(store, { task: 'T-009', nonce: 'oldver1' }), '', '真·旧版记录没有派发日志锚点')
+  assert.equal(definitionDrift({ task: 'T-009', nonce: 'oldver1' }, { title: 'x', note: '验收：y' }, { root: dir, recordedHash: '' }), null, '真·旧版记录仍按兼容口径不做比对')
+  assert.ok(definitionDrift(legacy, b.tasks[0], { root: dir, recordedHash: dispatchedHash })?.tampered)
+
+  // 调度员忘了传 definition_hash、tool 层也因缺 current.definition_hash 没拦住 → 必须仍判篡改、不自动验收。
+  const report = reportBlock({
+    NONCE: cur.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: cur.start_sha, COMMITS: sha,
+    CHANGES: 'tests/regression.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+    TEST_RESULT: '基线 1 passed, 0 failed → 交付后 1 passed, 0 failed；既有失败：—',
+    TEST_CHANGES: '仅新增 1 个用例', GATE: '自查，无高风险',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh',
+    DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '降级 current 后重交。',
+  })
+  const res = await acceptReport({ store, config, reportText: report })
+  assert.notEqual(res.action, 'auto_accept', JSON.stringify(res))
+  assert.equal(res.status, '待验证', JSON.stringify(res.status))
+  assert.ok(res.drift?.tampered, JSON.stringify(res.drift))
+  assert.match(res.drift.reason, /降级|派发记录/)
+  data = await store.load()
+  assert.ok(data.backlog.decisions.some(d => d.task === 'T-001' && /任务定义在派发后被改动/.test(d.question)), JSON.stringify(data.backlog.decisions))
+  assert.match(data.backlog.tasks[0].note, /⚠ 任务定义派发后被改动/)
+  assert.match(await readFile(store.runLogPath, 'utf8'), /T-001 \| DEFINITION_DRIFT \|/)
   await store.clearCurrent()
   await rm(dir, { recursive: true, force: true })
 }
@@ -2607,6 +2670,7 @@ async function main() {  const tests = [
     ['先红后绿：导入 / 收集 / 退化命令一律不放行，临时工作区清理', testRedGreenUncertain],
     ['先红后绿：验收流里拒掉天然会过的测试，换真测试后进待验证', testRedGreenAcceptFlow],
     ['先红后绿：标记冻结进定义指纹，删掉标记门禁仍生效', testRedGreenDefinitionFrozen],
+    ['先红后绿：重启后 current 降级成 v1 形状并删标记，仍判篡改不自动验收', testRedGreenLegacyDowngrade],
     ['先红后绿：pytest 失败 id 精确归属，同文件旧失败不背书', testRedGreenPytest],
     ['先红后绿：真回归不被误判（cd 子目录 / vitest / node --test / ENOENT / 空格路径 / 自定义 runner）', testRedGreenFalseRed],
     ['先红后绿：两遍重跑相互隔离，状态文件不垫红', testRedGreenStateLeak],

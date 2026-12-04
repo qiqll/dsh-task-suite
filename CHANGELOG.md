@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- **把 `current.json` 降级成旧版形状不再能关掉红转绿门禁**：重启后删掉 `def_v` / `definition` / `definition_hash`、再删备注里的 `验收方式：红转绿`，之前 `definitionDrift` 会按「旧版记录没有指纹」返回 null 静默放过，门禁随备注一起消失。现在 `CLAIM` / `DISPATCH` 行都记同一任务的 `def` 指纹（`CLAIM` 另记 `nonce` / `def_v` / `redgreen`）；缺失指纹的 `current.json` 只要能对上派发记录（连 `nonce` 一起改也不算），就判「记录被降级 = 篡改」，`task_accept` / `halt` / `resume` / `requeue` / P0 插队全部挂「待决策」、不自动验收。没有派发记录的真正旧版 current 仍按兼容口径不做比对，不会误报。连 `run.log` 一起伪造仍属超出本地信任边界的攻击，不在门禁保证范围内。
 - **自动验收不再被指纹门禁白拒一次**：`task_accept` 没收到 `definition_hash` 时，按插件进程内派发时冻结的副本兜底（worker 只能改文件，改不到内存），仍不从 `current.json` 取；进程重启后没有副本才拒绝验收并提示重新派发。定义被改窄 / `current.json` 被伪造仍按原来的口径挂「待决策」。
 - `tailLines` 先去掉结尾空行再取最后 N 行：命令输出几乎都以换行结尾，之前「最后 15 行」实际只有 14 行（测试输出尾部、基线输出都受影响）。
 - `IDLE` 已超过宽限期时，`WATCHDOG` 行与 `task_status` 返回的建议由「建议 nudge，仍无输出则建议停止」改为「建议停止」，与同一段文本里的停机步骤一致。
