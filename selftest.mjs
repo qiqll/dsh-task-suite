@@ -405,10 +405,11 @@ async function testRedGreenUncertain() {
   await commit(dir2, 'test(core): T-001 only tests')
   const onlyTests = await verifyTests({ root: dir2, startSha: start2, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
   assert.equal(onlyTests.verdict, 'FAIL_NOT_RED', JSON.stringify(onlyTests))
-  // 绝对路径 cd：交付运行允许（monorepo 常见），但基线重跑跑出了工作区 → 不指控 worker，转待决策。
+  // 绝对路径 cd：交付运行允许（monorepo 常见），但基线重跑跑出了工作区 → 判「不可验证」（T-033），
+  // 不再按歧义计自动失败 / 消耗那次人工判定机会。
   const escape = await verifyTests({ root: dir2, startSha: start2, testCmd: `cd ${shellQuote(dir2)} && bash tests/run.sh .`, timeoutSec: 60, redGreen: true })
-  assert.equal(escape.verdict, 'RED_GREEN_AMBIGUOUS', JSON.stringify(escape))
-  assert.match(escape.reason, /工作区之外/)
+  assert.equal(escape.verdict, 'UNVERIFIABLE', JSON.stringify(escape))
+  assert.match(escape.reason, /越出工作区|工作区之外/)
   await rm(dir2, { recursive: true, force: true })
 
   assert.deepEqual(await baseLeftover(), [], '基线临时工作区必须清理干净')
@@ -786,6 +787,110 @@ async function testRedGreenAmbiguousNoProgress() {
   assert.match(after2.backlog.tasks[0].note, /自动失败×2/)
   assert.ok(after2.backlog.blockers.some(b => b.task === 'T-001' && /连续验收失败 2 次/.test(b.desc)), JSON.stringify(after2.backlog.blockers))
   await rm(dir2, { recursive: true, force: true })
+}
+
+/**
+ * T-033：TEST_CMD 的 cd 越出工作区 → `UNVERIFIABLE`（不可验证），不再判歧义、不占那唯一一次机会。
+ * - 交付运行通过：进「待验证」并标「⚠ 机器无法核对」（不默认通过），不计自动失败、不挂决策单；
+ * - 交付运行本身就红：转「待决策」让人判断是否既有失败，同样不计自动失败；
+ * - 两种都不写「先红后绿待决策」，真正的歧义仍然保有唯一一次人工判定机会。
+ */
+async function testRedGreenCdOutsideUnverifiable() {
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  const outsideCmd = dir => `cd ${shellQuote(dir)} && bash tests/run.sh .`
+
+  // 1) 交付运行通过、基线跑不进工作区：待验证 + hold，不计失败也不占歧义额度。
+  const dir = await makeRedGreenProject()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  let data = await store.load()
+  addTasks(data.backlog, [{ title: 'cd 越界不可验证', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh .', note: '验收方式：红转绿' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 1)\n")
+  const sha = await commit(dir, 'test(core): T-001 green with current code')
+  const res = await acceptReport({
+    store, config,
+    reportText: reportBlock({
+      NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: sha,
+      CHANGES: 'tests/regression.test.mjs', TEST_CMD: outsideCmd(dir),
+      TEST_RESULT: '基线 — → 交付后 1 passed, 0 failed；既有失败：—',
+      TEST_CHANGES: '仅新增 1 个用例', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh .（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh .',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: 'cd 越出工作区。',
+    }),
+  })
+  assert.equal(res.test.verdict, 'UNVERIFIABLE', JSON.stringify(res.test))
+  assert.equal(res.status, '待验证', JSON.stringify(res))
+  assert.equal(res.action, 'await_user', JSON.stringify(res))
+  data = await store.load()
+  let task = data.backlog.tasks.find(t => t.id === 'T-001')
+  const firstNote = task.note
+  assert.doesNotMatch(firstNote, /自动失败×/, firstNote)
+  assert.doesNotMatch(firstNote, /先红后绿待决策/, firstNote)
+  assert.match(firstNote, /⚠ 机器无法核对/, firstNote)
+  assert.equal(verifyState(task).hold, true, '机器无法核对必须不默认通过')
+  assert.equal(data.backlog.decisions.filter(d => d.task === 'T-001').length, 0, '不可验证不该挂决策单')
+
+  // 2) 交付运行本身就红：转待决策让人判断，仍不计自动失败、不占歧义额度。
+  const dir2 = await makeRedGreenProject()
+  const store2 = new TaskStore(dir2, { stateDir: '.dsh/tasks' })
+  await store2.init()
+  data = await store2.load()
+  addTasks(data.backlog, [{ title: 'cd 越界交付有失败', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh .', note: '验收方式：红转绿' }])
+  await store2.saveBacklog(data.backlog)
+  const claim2 = await claimTask({ store: store2, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  await writeFile(join(dir2, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir2, 'tests/value.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 3)\n")
+  const sha2 = await commit(dir2, 'feat(core): T-001 fix with failing test')
+  const res2 = await acceptReport({
+    store: store2, config,
+    reportText: reportBlock({
+      NONCE: claim2.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim2.startSha, COMMITS: sha2,
+      CHANGES: 'src/value.js tests/value.test.mjs', TEST_CMD: outsideCmd(dir2),
+      TEST_RESULT: '基线 — → 交付后 0 passed, 1 failed；既有失败：—',
+      TEST_CHANGES: '仅新增 1 个用例', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh .（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh .',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: 'cd 越出工作区且交付有失败。',
+    }),
+  })
+  assert.equal(res2.test.verdict, 'UNVERIFIABLE', JSON.stringify(res2.test))
+  assert.ok(res2.test.failures.length, JSON.stringify(res2.test))
+  assert.equal(res2.status, '待决策', JSON.stringify(res2))
+  assert.equal(res2.action, 'ask_user', JSON.stringify(res2))
+  data = await store2.load()
+  task = data.backlog.tasks.find(t => t.id === 'T-001')
+  assert.doesNotMatch(task.note, /自动失败×/, task.note)
+  assert.doesNotMatch(task.note, /先红后绿待决策/, task.note)
+  assert.ok(data.backlog.decisions.some(d => d.task === 'T-001' && /cd 越出工作区|无法核对/.test(d.question)), JSON.stringify(data.backlog.decisions))
+
+  // 3) 不占歧义额度：把第 1 步留下的备注带到新任务上，真正的歧义仍然是第一次 → 待决策。
+  const dir3 = await makeAmbiguousBase()
+  const store3 = new TaskStore(dir3, { stateDir: '.dsh/tasks' })
+  await store3.init()
+  data = await store3.load()
+  addTasks(data.backlog, [{ title: '歧义额度未被占用', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh .', note: firstNote.replace(/^验收：[^；]*；?/, '') }])
+  await store3.saveBacklog(data.backlog)
+  const claim3 = await claimTask({ store: store3, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const sha3 = await applyAmbiguousDelivery(dir3)
+  const res3 = await acceptReport({
+    store: store3, config,
+    reportText: reportBlock({
+      NONCE: claim3.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim3.startSha, COMMITS: sha3,
+      CHANGES: 'src/value.js tests/one.test.mjs tests/two.test.mjs tests/old.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+      TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+      TEST_CHANGES: 'tests/old.test.mjs：旧断言依赖已下线的分支', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh .（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh .',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '真正的歧义。',
+    }),
+  })
+  assert.equal(res3.status, '待决策', '不可验证不消耗歧义额度，真正的歧义仍只给一次人工判定机会')
+  data = await store3.load()
+  assert.match(data.backlog.tasks[0].note, /自动失败×1/)
+  assert.match(data.backlog.tasks[0].note, /先红后绿待决策/)
+  await rm(dir, { recursive: true, force: true })
+  await rm(dir2, { recursive: true, force: true })
+  await rm(dir3, { recursive: true, force: true })
 }
 
 /**
@@ -2848,6 +2953,7 @@ async function main() {  const tests = [
     ['先红后绿：文件级失败不算归因，既有文件级失败不拖成待决策', testRedGreenFileLevel],
     ['先红后绿：无法归因不跳门禁、计自动失败且只给一次机会', testRedGreenAmbiguousFlow],
     ['先红后绿：歧义计无进展，第二次按 FAIL_NOT_RED 转阻塞（与文档一致）', testRedGreenAmbiguousNoProgress],
+    ['先红后绿：cd 越出工作区判不可验证，不计自动失败、不占歧义额度', testRedGreenCdOutsideUnverifiable],
     ['改弱审计：未说明的改动记验收失败，与歧义合成一条（不挂两张单）', testWeakeningUnexplainedSingleFailure],
     ['先红后绿：TEST_CMD 只 overlay 入口脚本，不 overlay 参数里的源码', testRedGreenEntryOnlyOverlay],
     ['先红后绿：参数位带 shebang 的源码也不 overlay（真回归判 PASS，天然会过判 FAIL_NOT_RED）', testRedGreenShebangArgNotOverlay],
