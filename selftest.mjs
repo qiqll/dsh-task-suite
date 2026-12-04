@@ -1,4 +1,4 @@
-import { mkdtemp, writeFile, mkdir, readFile, rm, chmod } from 'node:fs/promises'
+import { mkdtemp, writeFile, mkdir, readFile, readdir, rm, chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert'
@@ -12,7 +12,7 @@ import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requ
 import { currentWork } from './lib/tasks.js'
 import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState } from './lib/verifyflow.js'
 import { createTools } from './lib/tools.js'
-import { definitionHash, definitionHashV1, taskDefinition, acceptanceClause, _clearFrozenDefinitions, definitionDrift } from './lib/tasks.js'
+import { definitionHash, definitionHashV1, definitionHashV2, taskDefinition, acceptanceClause, _clearFrozenDefinitions, definitionDrift, restoreDefinition, frozenRedGreen, redGreenMode } from './lib/tasks.js'
 import { isPassAnswer, isRejectAnswer, routeDecision } from './lib/decide.js'
 import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged } from './lib/verify.js'
 import { weakeningExplained } from './lib/accept.js'
@@ -155,7 +155,17 @@ async function makeRedGreenProject({ git = true } = {}) {
   await mkdir(join(dir, 'tests'), { recursive: true })
   await mkdir(join(dir, 'src'), { recursive: true })
   await writeFile(join(dir, 'src/value.js'), 'export const value = 1\n')
-  await writeFile(join(dir, 'tests/run.sh'), '#!/bin/bash\nout=0\nfor f in tests/*.test.mjs; do\n  [ -e "$f" ] || continue\n  node "$f" || out=1\ndone\nexit $out\n')
+  // 失败时输出 <文件>::<用例> 形式的 id（pytest 风格）：先红后绿只认这种可归因的失败。
+  await writeFile(join(dir, 'tests/run.sh'), [
+    '#!/bin/bash',
+    'out=0',
+    'for f in tests/*.test.mjs; do',
+    '  [ -e "$f" ] || continue',
+    '  node "$f" || { echo "FAILED $f::$(basename "$f" .test.mjs)"; out=1; }',
+    'done',
+    'exit $out',
+    '',
+  ].join('\n'))
   await chmod(join(dir, 'tests/run.sh'), 0o755)
   await writeFile(join(dir, 'README.md'), 'red green project\n')
   if (git) {
@@ -163,6 +173,11 @@ async function makeRedGreenProject({ git = true } = {}) {
     await commit(dir, 'init')
   }
   return dir
+}
+
+async function tmpLeftovers(prefix) {
+  const before = new Set((await readdir(tmpdir())).filter(n => n.startsWith(prefix)))
+  return async () => (await readdir(tmpdir())).filter(n => n.startsWith(prefix) && !before.has(n))
 }
 
 /** 只改代码、不加测试；或加了天然会过的测试 —— 红转绿都要判 FAIL_NOT_RED。 */
@@ -210,6 +225,90 @@ async function testRedGreenAcceptance() {
   assert.equal(preGood.verdict, 'PASS_PREEXISTING', JSON.stringify(preGood))
   assert.equal(preGood.redgreen.ok, true)
   await rm(dir2, { recursive: true, force: true })
+
+  // 同文件里原有旧失败：不能给「追加的天然会过的断言」背书（reviewer 复现 3）。
+  const dir3 = await makeRedGreenProject()
+  await writeFile(join(dir3, 'tests/foo.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 2)\n")
+  const start3 = await commit(dir3, 'baseline with failing foo')
+  await writeFile(join(dir3, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir3, 'tests/foo.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 2)\nassert.equal(1, 1)\n")
+  await commit(dir3, 'feat(core): T-001 append trivial assert')
+  const sameFile = await verifyTests({ root: dir3, startSha: start3, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(sameFile.verdict, 'FAIL_NOT_RED', JSON.stringify(sameFile))
+  assert.match(sameFile.reason, /没有一条归属到新增测试/)
+  await rm(dir3, { recursive: true, force: true })
+
+  // 删掉基线里的坏用例 + 加天然会过的测试：基线重跑时坏用例还在，不能算红（reviewer 复现 1a）。
+  const dir4 = await makeRedGreenProject()
+  await writeFile(join(dir4, 'tests/old.test.mjs'), "throw new Error('OLD_BREAKAGE')\n")
+  const start4 = await commit(dir4, 'baseline with bad old test')
+  await rm(join(dir4, 'tests/old.test.mjs'), { force: true })
+  await writeFile(join(dir4, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir4, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  await commit(dir4, 'feat(core): T-001 drop bad test')
+  const del = await verifyTests({ root: dir4, startSha: start4, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(del.verdict, 'FAIL_NOT_RED', JSON.stringify(del))
+  await rm(dir4, { recursive: true, force: true })
+
+  // 非 ASCII / 空格路径：git diff --name-status -z 不丢路径，真回归测试照样能归属（reviewer 复现 5）。
+  const dir5 = await makeRedGreenProject()
+  const start5 = (await gitText(dir5, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir5, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir5, 'tests/中文回归.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await commit(dir5, 'feat(core): T-001 unicode test path')
+  const unicode = await verifyTests({ root: dir5, startSha: start5, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(unicode.verdict, 'PASS', JSON.stringify(unicode))
+  assert.ok(unicode.redgreen.attributed.some(id => id.includes('中文回归')), JSON.stringify(unicode.redgreen))
+  await rm(dir5, { recursive: true, force: true })
+}
+
+/** 先红后绿的不确定场景：导入 / 收集 / 环境错误、退化命令一律不放行；临时工作区必须清理干净。 */
+async function testRedGreenUncertain() {
+  const baseLeftover = await tmpLeftovers('dsh-ts-base-')
+  // 1b：新测试只 import 修复新增的模块 → 基线上 ERR_MODULE_NOT_FOUND，不算红。
+  const dir = await makeRedGreenProject()
+  const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir, 'src/feature.js'), 'export const feature = 1\n')
+  await writeFile(join(dir, 'tests/feature.test.mjs'), "import assert from 'node:assert'\nimport { feature } from '../src/feature.js'\nassert.equal(feature, 1)\n")
+  await commit(dir, 'feat(core): T-001 new module + import test')
+  const imp = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(imp.verdict, 'FAIL_UNPARSED', JSON.stringify(imp))
+  assert.match(imp.reason, /导入|收集|环境/)
+
+  // 1c：新增非测试路径的 runner 被 baselineBody 丢掉后退化成 `bash .` → 空失败集合不算红。
+  const runner = [
+    '#!/bin/bash',
+    'out=0',
+    'for f in tests/*.test.mjs; do',
+    '  [ -e "$f" ] || continue',
+    '  node "$f" || { echo "FAILED $f::$(basename "$f" .test.mjs)"; out=1; }',
+    'done',
+    'exit $out',
+    '',
+  ].join('\n')
+  await mkdir(join(dir, 'scripts'), { recursive: true })
+  await writeFile(join(dir, 'scripts/run-tests.sh'), runner)
+  await chmod(join(dir, 'scripts/run-tests.sh'), 0o755)
+  await commit(dir, 'chore(core): T-001 add runner')
+  const degenerate = await verifyTests({ root: dir, startSha: start, testCmd: 'bash scripts/run-tests.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(degenerate.verdict, 'FAIL_UNPARSED', JSON.stringify(degenerate))
+  assert.match(degenerate.reason, /失败用例 id|收集|环境/)
+  await rm(dir, { recursive: true, force: true })
+
+  // 只改测试文件、没改源代码 → 基线和工作区行为一样，不能算红。
+  const dir2 = await makeRedGreenProject()
+  const start2 = (await gitText(dir2, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir2, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 1)\n")
+  await commit(dir2, 'test(core): T-001 only tests')
+  const onlyTests = await verifyTests({ root: dir2, startSha: start2, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(onlyTests.verdict, 'FAIL_NOT_RED', JSON.stringify(onlyTests))
+  // `cd ..` 越出工作区：基线核对不能跑到真树上（reviewer 复现 7）。
+  const escape = await verifyTests({ root: dir2, startSha: start2, testCmd: 'cd .. && bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(escape.verdict, 'FAIL_UNPARSED', JSON.stringify(escape))
+  assert.match(escape.reason, /越出工作区/)
+  await rm(dir2, { recursive: true, force: true })
+
+  assert.deepEqual(await baseLeftover(), [], '基线临时工作区必须清理干净')
 }
 
 /** 验收流：标了「验收方式：红转绿」时天然会过的测试被拒，换成真回归测试后进待验证。 */
@@ -259,6 +358,43 @@ async function testRedGreenAcceptFlow() {
   assert.equal(accepted.status, '待验证', JSON.stringify(accepted.test))
   after = await store.load()
   assert.match(after.backlog.tasks[0].note, /先红后绿已核对/)
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** 标记必须冻结：worker 派发后删掉「验收方式：红转绿」，门禁仍然生效。 */
+async function testRedGreenDefinitionFrozen() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await commit(dir, 'chore: init')
+  let data = await store.load()
+  addTasks(data.backlog, [{ title: '红转绿冻结', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh', note: '验收方式：红转绿' }])
+  await store.saveBacklog(data.backlog)
+  // v2 旧记录（没有 redGreen 字段）升级后不误报篡改
+  const v2def = { title: '红转绿冻结', acceptance: 'bash tests/run.sh', priority: 'P1', autoAccept: false, externalVerification: '' }
+  assert.equal(definitionDrift({ task: 'T-001', nonce: 'legacy2', def_v: 2, definition: v2def, definition_hash: definitionHashV2(v2def) }, data.backlog.tasks[0], { root: dir }), null, 'v2 记录升级后不应误报')
+  // 标记参与指纹：删掉它就会被发现
+  assert.notEqual(definitionHash({ ...v2def, redGreen: true }), definitionHash({ ...v2def, redGreen: false }))
+  // 标记写在换行 / 句号后也要认（reviewer 复现 8：不能因为换行就静默关掉门禁）
+  assert.equal(redGreenMode('验收：bash tests/run.sh\n验收方式：红转绿'), true)
+  assert.equal(redGreenMode('验收：x。验收方式：红转绿'), true)
+  assert.equal(redGreenMode('验收：x；补充：验收方式：红转绿'), false)
+  let claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  assert.equal(claim.current.def_v, 3)
+  assert.equal(claim.current.definition.redGreen, true)
+  const cur = await store.readCurrent()
+  let b = (await store.load()).backlog
+  b.tasks[0].note = b.tasks[0].note.replace(/；?验收方式：红转绿/, '')
+  await store.saveBacklog(b)
+  data = await store.load()
+  const drift = definitionDrift(cur, data.backlog.tasks[0], { root: dir })
+  assert.ok(drift?.changed.some(c => c.key === 'redGreen'), JSON.stringify(drift))
+  // 门禁用冻结值：note 里已经没有标记，仍然算开着
+  assert.equal(frozenRedGreen(cur, data.backlog.tasks[0].note, { root: dir }), true)
+  // 恢复定义后标记回到 backlog
+  restoreDefinition(data.backlog.tasks[0], drift.frozen)
+  assert.match(data.backlog.tasks[0].note, /验收方式：红转绿/)
+  await store.clearCurrent()
   await rm(dir, { recursive: true, force: true })
 }
 
@@ -1737,7 +1873,9 @@ async function main() {  const tests = [
     ['backlog store + add + parse', testBacklogStore],
     ['verify tests + weakening audit', testVerifyAndWeakening],
     ['先红后绿：天然会过的测试判 FAIL_NOT_RED，真回归测试 PASS', testRedGreenAcceptance],
+    ['先红后绿：导入 / 收集 / 退化命令一律不放行，临时工作区清理', testRedGreenUncertain],
     ['先红后绿：验收流里拒掉天然会过的测试，换真测试后进待验证', testRedGreenAcceptFlow],
+    ['先红后绿：标记冻结进定义指纹，删掉标记门禁仍生效', testRedGreenDefinitionFrozen],
     ['先红后绿：文件快照模式同样核对', testRedGreenFileMode],
     ['loop start / inbox merge / decision report', testDecisionAndInbox],
     ['claim + accept happy path + nonce gate', testClaimAcceptHappy],
