@@ -741,6 +741,41 @@ async function testRedGreenEntryOnlyOverlay() {
   await rm(dir, { recursive: true, force: true })
 }
 
+/**
+ * T-030：参数位上的源码即使带 shebang / 可执行位也不算 runner，不能 overlay 进基线。
+ * 盖进去等于基线带着修复跑：真回归会被判成「基线就绿」（假 FAIL_NOT_RED），天然会过的测试又会糊成假绿。
+ */
+async function testRedGreenShebangArgNotOverlay() {
+  // 1) 参数位传带 shebang 的源码 + 真回归测试：基线仍用旧源码 → 新测试要红 → PASS。
+  const dir = await makeRedGreenProject()
+  await writeFile(join(dir, 'src/cli.mjs'), '#!/usr/bin/env node\nexport const value = 1\n')
+  await chmod(join(dir, 'src/cli.mjs'), 0o755)
+  await commit(dir, 'chore(T-001): add shebang source')
+  const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir, 'src/cli.mjs'), '#!/usr/bin/env node\nexport const value = 2\n')
+  await chmod(join(dir, 'src/cli.mjs'), 0o755)
+  await writeFile(join(dir, 'tests/cli.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/cli.mjs'\nassert.equal(value, 2)\n")
+  await commit(dir, 'fix(core): T-001 fix + shebang source as arg')
+  const res = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh . src/cli.mjs', timeoutSec: 120, redGreen: true })
+  assert.equal(res.verdict, 'PASS', JSON.stringify(res))
+  assert.ok(res.redgreen.attributed.includes('tests/cli.test.mjs::cli'), JSON.stringify(res.redgreen))
+  await rm(dir, { recursive: true, force: true })
+
+  // 2) 同一个 shebang 源码 + 天然会过的测试：仍是 FAIL_NOT_RED，不能因为参数位的源码被盖进去就变绿。
+  const dir2 = await makeRedGreenProject()
+  await writeFile(join(dir2, 'src/cli.mjs'), '#!/usr/bin/env node\nexport const value = 1\n')
+  await chmod(join(dir2, 'src/cli.mjs'), 0o755)
+  await commit(dir2, 'chore(T-001): add shebang source')
+  const start2 = (await gitText(dir2, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir2, 'src/cli.mjs'), '#!/usr/bin/env node\nexport const value = 2\n')
+  await chmod(join(dir2, 'src/cli.mjs'), 0o755)
+  await writeFile(join(dir2, 'tests/trivial.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  await commit(dir2, 'fix(core): T-001 trivial test + shebang source as arg')
+  const res2 = await verifyTests({ root: dir2, startSha: start2, testCmd: 'bash tests/run.sh . src/cli.mjs', timeoutSec: 120, redGreen: true })
+  assert.equal(res2.verdict, 'FAIL_NOT_RED', JSON.stringify(res2))
+  await rm(dir2, { recursive: true, force: true })
+}
+
 /** 验收流：标了「验收方式：红转绿」时天然会过的测试被拒，换成真回归测试后进待验证。 */
 async function testRedGreenAcceptFlow() {
   const dir = await makeRedGreenProject()
@@ -2679,6 +2714,7 @@ async function main() {  const tests = [
     ['先红后绿：文件级失败不算归因，既有文件级失败不拖成待决策', testRedGreenFileLevel],
     ['先红后绿：无法归因不跳门禁、计自动失败且只给一次机会', testRedGreenAmbiguousFlow],
     ['先红后绿：TEST_CMD 只 overlay 入口脚本，不 overlay 参数里的源码', testRedGreenEntryOnlyOverlay],
+    ['先红后绿：参数位带 shebang 的源码也不 overlay（真回归判 PASS，天然会过判 FAIL_NOT_RED）', testRedGreenShebangArgNotOverlay],
     ['先红后绿：文件快照模式同样核对', testRedGreenFileMode],
     ['loop start / inbox merge / decision report', testDecisionAndInbox],
     ['claim + accept happy path + nonce gate', testClaimAcceptHappy],

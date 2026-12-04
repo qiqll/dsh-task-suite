@@ -113,7 +113,7 @@
 
 仍然全绿（天然就会过）或新失败明确不归属新增测试 → `FAIL_NOT_RED`，退回待开始并记 `自动失败×N`。空失败集合 / 收集 / 导入 / `ERROR`（setup）/ 环境错误 → `FAIL_UNPARSED`。失败 id 归不到新测试但**格式确实对不上**（只有裸用例名且改了多个测试文件、只有文件级失败、路径只在文件名一致）→ `RED_GREEN_AMBIGUOUS`：**其它门禁（测试改弱 / 高风险）照常跑完**，只有没有其它问题时才转「待决策」并附基线输出；同时**计入一次 `自动失败×N`**，同一任务**只给一次机会**——第二次直接按 `FAIL_NOT_RED` 处理。`task_answer` 答复后任务回到待开始（可 `task_confirm` 归档或重新派发），打回走 `task_reject`。
 
-归属支持 pytest 的 `文件::用例`、vitest/jest 的 `FAIL 文件 > …`、node --test 的 `test at 文件:行` + 裸用例名；裸用例名只在「本次只改一个测试文件」时算。`TEST_CMD` 里**入口脚本**（解释器后的第一个 token、或参数位置上的可执行 / shebang 脚本）改过会一起 overlay；当参数传的源码不会被 overlay（否则基线就带着修复跑）。两遍基线重跑各用独立工作区，上一遍留下的状态文件不会把新测试垫红。git 与文件快照两种模式都适用。
+归属支持 pytest 的 `文件::用例`、vitest/jest 的 `FAIL 文件 > …`、node --test 的 `test at 文件:行` + 裸用例名；裸用例名只在「本次只改一个测试文件」时算。`TEST_CMD` 里**入口脚本**（解释器后的第一个 token，也就是解释器要跑的那支脚本）改过会一起 overlay；参数位置一律不 overlay —— 哪怕带 shebang / 可执行位（那多半是这次要修的源码，盖进去基线就带着修复跑，真回归会被判成「基线就绿」）。两遍基线重跑各用独立工作区，上一遍留下的状态文件不会把新测试垫红。git 与文件快照两种模式都适用。
 
 **防篡改边界**：`验收方式：红转绿` 冻结进派发时的定义指纹，`task_accept` 应传 `definition_hash`（派发时 `task_pick` / `task_loop tick` 返回的 `definition_hash`，由调度员在派发那一刻记下，不经 worker）；忘了传时只按插件进程内派发时冻结的副本兜底（worker 改不到内存），插件中途重启过就拒绝验收、需重新派发。把 `current.json` 降级成旧版形状（删 `def_v` / `definition` / `definition_hash`）再删备注标记也绕不过去：`run.log` 的 `CLAIM` / `DISPATCH` 行留着同一任务的派发指纹（连 `nonce` 一起改也能对上），`definitionDrift` 据此判「记录被降级 = 篡改」，照旧挂「待决策」、不自动验收；只有派发日志里也找不到该任务的真·旧版 current 才按兼容口径放过。worker 若同时伪造 `current.json` 与 `run.log`，属于超出本地信任边界的攻击，不在门禁保证范围内——本仓库内没有仓库外的可信锚点。
 
