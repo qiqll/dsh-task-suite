@@ -1,14 +1,17 @@
-import { mkdtemp, writeFile, mkdir, readFile, readdir, rm, chmod } from 'node:fs/promises'
+import { mkdtemp, writeFile, mkdir, readFile, readdir, rm, chmod, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import assert from 'node:assert'
 import { access } from 'node:fs/promises'
 import { runProcess, gitText, shellQuote } from './lib/util.js'
+import { STATUS } from './lib/markdown.js'
 import { TaskStore, normalizeConfig } from './lib/store.js'
 import { addTasks, nextTask, claimTask, buildStatusReport, confirmTask, staleMs } from './lib/tasks.js'
 import { acceptReport } from './lib/accept.js'
 import { verifyTests, checkTestWeakening, parseFailures } from './lib/verify.js'
 import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog, watchdogThresholds, watchdogAdvisory } from './lib/loop.js'
+import { tickCheck } from './lib/tickcheck.js'
 import { currentWork } from './lib/tasks.js'
 import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState } from './lib/verifyflow.js'
 import { createTools } from './lib/tools.js'
@@ -2184,6 +2187,124 @@ async function testWatchdogNudgeGrace() {
   await rm(dir, { recursive: true, force: true })
 }
 
+// T-035：定时心跳的一行判定 dsh-task --tick-check（纯读，见 lib/tickcheck.js）。
+async function testTickCheck() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  // init 会改 .gitignore：提交掉，避免它一直是「新鲜脏文件」影响看门狗的仓库时间。
+  await commit(dir, 'chore: task state ignore')
+  const config = { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3 }
+
+  // 空池、循环未运行：没有可派发的活 → NOOP。
+  let res = await tickCheck({ store, config })
+  assert.equal(res.action, 'NOOP')
+  assert.equal(res.text, 'NOOP')
+
+  // 有可派发任务但没有循环会话 → ACT:循环未运行。
+  let data = await store.load()
+  addTasks(data.backlog, [{ title: '心跳任务', priority: 'P2', module: 'core', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  res = await tickCheck({ store, config })
+  assert.equal(res.action, 'ACT')
+  assert.equal(res.text, 'ACT:循环未运行（还有可派发任务 T-001）')
+
+  // 循环在跑、worker 正在做、看门狗正常 → NOOP；纯读：状态文件一个都没动。
+  await startLoop({ store, config, max: 5, hours: 8 })
+  data = await store.load()
+  await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'auto', dirtyPaths: [] })
+  const stateFiles = [store.backlogPath, store.progressPath, store.runLogPath, store.sessionPath, store.currentPath]
+  const snap = async () => Promise.all(stateFiles.map(async path => {
+    try { return [path, (await stat(path)).mtimeMs] } catch { return [path, null] }
+  }))
+  const before = await snap()
+  res = await tickCheck({ store, config })
+  assert.equal(res.text, 'NOOP', JSON.stringify(res))
+  assert.deepEqual(await snap(), before, 'tick-check 不应写任何状态文件')
+
+  // worker 已交付待验收 → ACT。
+  await store.writeCurrent({ ...(await store.readCurrent()), phase: 'review_pending' })
+  res = await tickCheck({ store, config })
+  assert.equal(res.text, 'ACT:T-001 已交付待验收（phase=review_pending）')
+
+  // inbox 有未合并 → ACT。
+  await store.writeInbox({ type: 'task', body: '新需求一条' })
+  res = await tickCheck({ store, config })
+  assert.match(res.text, /inbox 有 1 条未合并/)
+  for (const entry of await store.readInbox()) await store.archiveInbox(entry)
+
+  // 待验证到期（到期前 1 天）→ ACT。
+  await store.clearCurrent()
+  data = await store.load()
+  data.backlog.tasks.push({
+    id: 'T-002', title: '待验证任务', module: 'core', status: STATUS.VERIFY, deps: '—', priority: 'P2',
+    note: `验收：x；待验证起：${daysAgo(6)}；怎么验：看面板`,
+  })
+  data.backlog.nextTaskId = 'T-003'
+  await store.saveBacklog(data.backlog)
+  res = await tickCheck({ store, config })
+  assert.match(res.text, /^ACT:待验证到期：T-002（等待 6 天，到期 \d{4}-\d{2}-\d{2}）$/)
+
+  // 标了「默认通过：否」的待验证不催，别的都安静 → NOOP。
+  data = await store.load()
+  data.backlog.tasks.find(t => t.id === 'T-002').note = '验收：x；默认通过：否；待验证起：2026-12-01；怎么验：看面板'
+  await store.saveBacklog(data.backlog)
+  res = await tickCheck({ store, config })
+  assert.equal(res.text, 'NOOP', JSON.stringify(res))
+
+  // 看门狗有告警（IDLE）→ ACT。
+  const now = Date.now()
+  const old = new Date(now - 120 * 60000)
+  await store.writeCurrent({ task: 'T-001', title: '心跳任务', phase: 'running', started: now - 120 * 60000, worker: 'worker-T-001', nonce: '12345678' })
+  const rawLog = await readFile(store.runLogPath, 'utf8')
+  await writeFile(store.runLogPath, rawLog.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z/gm, old.toISOString()))
+  res = await tickCheck({ store, config, nowMs: now })
+  assert.match(res.text, /^ACT:看门狗告警 T-001 IDLE（建议停止）$/)
+
+  await rm(dir, { recursive: true, force: true })
+}
+
+const TICK_CLI_PATH = fileURLToPath(new URL('./bin/dsh-task', import.meta.url))
+
+async function testTickCheckCli() {
+  const run = (cwd, extra = []) => runProcess(process.execPath, [TICK_CLI_PATH, '--tick-check', ...extra], { cwd, timeoutMs: 60000 })
+
+  // 无 .dsh/tasks：NOOP、退出 0、只有一行、stderr 安静。
+  const noPool = await mkdtemp(join(tmpdir(), 'dsh-tick-nopool-'))
+  let r = await run(noPool)
+  assert.equal(r.code, 0, r.stderr)
+  assert.equal(r.stdout, 'NOOP\n')
+  assert.equal(r.stderr, '')
+
+  // 初始化空池同样 NOOP。
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  r = await run(dir)
+  assert.equal(r.code, 0, r.stderr)
+  assert.equal(r.stdout, 'NOOP\n')
+
+  // 有可派发任务 → ACT:<原因>：一行、退出 0。
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '心跳任务', priority: 'P2', module: 'core', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  r = await run(dir)
+  assert.equal(r.code, 0, r.stderr)
+  assert.equal(r.stdout.trim(), 'ACT:循环未运行（还有可派发任务 T-001）')
+  assert.equal(r.stdout.trim().split('\n').length, 1)
+
+  // -C 指到不存在的目录 / 多余参数：前者仍是 NOOP 退出 0，后者按用法错误退出 1。
+  r = await run(dir, ['-C', join(noPool, 'nope')])
+  assert.equal(r.code, 0, r.stderr)
+  assert.equal(r.stdout, 'NOOP\n')
+  r = await run(dir, ['多余参数'])
+  assert.equal(r.code, 1)
+  assert.match(r.stderr, /不接受额外参数/)
+
+  await rm(dir, { recursive: true, force: true })
+  await rm(noPool, { recursive: true, force: true })
+}
+
 async function testRunLogEvents() {
   const dir = await makeRepo()
   const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
@@ -2978,6 +3099,8 @@ async function main() {  const tests = [
     ['通知：默认静默 / 开关 / 命令注入 / 去重 / 超时 / 主流程接线', testNotifyPolicy],
     ['看门狗：IDLE / SPIN / OK 三态 + WATCHDOG 行 + 状态建议', testWatchdogStates],
     ['看门狗：nudge→建议停止 宽限 watchdogNudgeGraceMin 可配置（默认 40）', testWatchdogNudgeGrace],
+    ['tick-check：worker 在跑 / 看门狗正常 → NOOP；交付 / inbox / 待验证到期 / 看门狗告警 → ACT', testTickCheck],
+    ['tick-check CLI：一行输出、退出码 0、无任务池 NOOP', testTickCheckCli],
     ['run.log 事件：DISPATCH / WATCHDOG / DECIDED / REJECTED / ROLLBACK', testRunLogEvents],
     ['定义指纹：派发返回 / run.log 带 definition_hash，验收不传参按派发时指纹兜底', testDispatchDefinitionHash],
     ['答复路由：中文「通过」归档 / 过期通过跳过 / 进行中不被打回 / 归档重开', testDecisionRouting],

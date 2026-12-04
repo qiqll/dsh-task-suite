@@ -18,6 +18,7 @@ import { routeDecision } from '../lib/decide.js'
 import { verifyState, timeoutDaysOf } from '../lib/verifyflow.js'
 import { RESUME_DEFAULT_PASS_RE } from '../lib/tasks.js'
 import { parseBacklog, renderBacklog, STATUS } from '../lib/markdown.js'
+import { tickCheck, TICK_NOOP, loopRunning } from '../lib/tickcheck.js'
 import { exists, isDir, readText, runProcess, cell } from '../lib/util.js'
 
 const CLI_PATH = fileURLToPath(import.meta.url)
@@ -27,6 +28,7 @@ const HELP = `dsh-task — DeepSeek Harness 任务池终端命令（对齐 claud
 
 用法：
   dsh-task [-C <目录>] --status
+  dsh-task [-C <目录>] --tick-check
   dsh-task [-C <目录>] -d <T-001[,T-002…]> "答复内容"
   dsh-task [-C <目录>] --pass [T-001 T-002 …] [--except T-003[,T-004…]]
   dsh-task --selftest
@@ -34,6 +36,10 @@ const HELP = `dsh-task — DeepSeek Harness 任务池终端命令（对齐 claud
 
 动作：
   --status              打印任务池概览：各优先级 / 状态计数、进行中、待验证、待决策、阻塞、下一步建议
+  --tick-check          定时心跳用的一行判定：只读检查任务池，输出 NOOP 或 ACT:<原因列表>。
+                        NOOP = 无事可做；ACT = 有活要干（worker 待验收 / inbox 未合并 / 待验证到期 /
+                        看门狗告警 / 循环未运行…），此时才需要加载 skill task-loop。找不到任务池也输出
+                        NOOP（退出码 0），可以直接放进定时提醒的 prompt。不改任何状态。
   -d, --decision <ID…>  答复任务；ID 逗号分隔可一次写多个。待决策 / 阻塞 → 待开始；待验证 → 通过类归档、
                         「别默认通过」保留并标记、其余打回；已归档 + 打回类 → 重开
   --pass [ID…]          确认「待验证」通过并归档到 dev-progress.md（不写 ID = 全部待验证任务）
@@ -47,6 +53,7 @@ const HELP = `dsh-task — DeepSeek Harness 任务池终端命令（对齐 claud
 
 示例：
   dsh-task --status
+  dsh-task --tick-check
   dsh-task -d T-016 "方案 B，按 qtask 语义实现"
   dsh-task -d T-7,t-9 "通过，可以合入"
   dsh-task --pass
@@ -113,6 +120,7 @@ class CliStore extends TaskStore {
 
 const ACTION_LABELS = {
   status: '--status',
+  tickCheck: '--tick-check',
   decision: '-d',
   pass: '--pass',
   selftest: '--selftest',
@@ -140,6 +148,7 @@ function parseArgs(argv) {
     if (arg === '-h' || arg === '--help') { opts.action = 'help'; return opts }
     if (arg === '-C' || arg === '--dir') { opts.dir = needValue(argv, i, arg, '项目目录'); i++; continue }
     if (arg === '--status') { setAction('status'); continue }
+    if (arg === '--tick-check') { setAction('tickCheck'); continue }
     if (arg === '-d' || arg === '--decision') {
       opts.ids = needValue(argv, i, arg, '任务 ID，如 T-016')
       setAction('decision')
@@ -216,23 +225,30 @@ async function cmdStatus(store) {
   return 0
 }
 
-/** 自动循环在跑时，backlog / dev-progress 只由调度员写：终端答复改投 inbox，下次 tick 合并。 */
-// 超过这么久没有任何运行流水、也没有进行中任务，视为循环疑似中断（会话退出没走 stop）。
-const LOOP_STALE_MS = 3 * 60 * 60 * 1000
-
-async function loopRunning(store) {
-  const session = await store.readSession()
-  if (!session || session.active === false) return false
-  const now = Date.now()
-  const hours = Number(session.hours)
-  if (Number(session.run_started) && Number.isFinite(hours) && hours > 0 && now - Number(session.run_started) > hours * 3600000) return false
-  if (await store.readCurrent()) return true
-  let lastAt = Number(session.run_started) || 0
-  for (const line of await store.logTail(20)) {
-    const at = Date.parse((/^(\d{4}-\d{2}-\d{2}T[\d:.]+Z) \|/.exec(line) || [])[1] || '')
-    if (Number.isFinite(at) && at > lastAt) lastAt = at
+/**
+ * --tick-check：定时心跳的一行判定（纯读，见 lib/tickcheck.js）。
+ * 找不到任务池（或 -C 指到不存在的目录）同样输出 NOOP，退出码 0 —— 心跳不需要区分「没池」和「没事」。
+ */
+async function cmdTickCheck(opts) {
+  const root = await resolveRootOrNull(opts.dir)
+  if (!root) {
+    out(TICK_NOOP)
+    return 0
   }
-  return now - lastAt <= LOOP_STALE_MS
+  const store = new CliStore(root, { stateDir: STATE_DIR })
+  const result = await tickCheck({ store, config: store.config })
+  out(result.text)
+  return 0
+}
+
+async function resolveRootOrNull(dir) {
+  try {
+    return await resolveRoot(dir)
+  } catch (error) {
+    // 只有「没有任务池 / 目录不存在」算 NOOP；其它错误（权限、IO）照常报错，别让心跳静默吞掉故障。
+    if (error instanceof CliError) return ''
+    throw error
+  }
 }
 
 async function deliverToInbox(store, ids, body, label) {
@@ -609,6 +625,26 @@ async function selftest() {
     if (!/任务池为空/.test(passResult.stderr)) throw new Error(`空池 --pass 错误信息不明确\n${describe(passResult)}`)
   })
 
+  await check('--tick-check：一行 NOOP / ACT，找不到任务池也是 NOOP', async () => {
+    const tickRoot = await makeRoot('dsh-task-tick-')
+    const tickStore = new CliStore(tickRoot, { stateDir: STATE_DIR })
+    await tickStore.init()
+    let tick = await runCli(['--tick-check', '-C', tickRoot], dir)
+    if (tick.code !== 0 || tick.stdout.trim() !== 'NOOP') throw new Error(`空池应输出 NOOP\n${describe(tick)}`)
+    const seed = await tickStore.load()
+    addTasks(seed.backlog, [{ title: '心跳任务', priority: 'P2', module: 'CLI', acceptance: 'node selftest.mjs' }])
+    await tickStore.saveBacklog(seed.backlog)
+    tick = await runCli(['--tick-check', '-C', tickRoot], dir)
+    if (tick.code !== 0 || tick.stdout.trim() !== 'ACT:循环未运行（还有可派发任务 T-001）') throw new Error(`未启动循环应 ACT\n${describe(tick)}`)
+    await tickStore.writeSession({ run_started: Date.now(), max: 5, hours: 8, done: 0, noprog: 0, active: true })
+    await tickStore.writeCurrent({ task: 'T-001', phase: 'review_pending', started: Date.now() })
+    tick = await runCli(['--tick-check', '-C', tickRoot], dir)
+    if (tick.code !== 0 || !/^ACT:.*已交付待验收/.test(tick.stdout.trim())) throw new Error(`worker 已交付应 ACT\n${describe(tick)}`)
+    const noPool = await makeRoot('dsh-task-tick-nopool-')
+    tick = await runCli(['--tick-check', '-C', noPool], dir)
+    if (tick.code !== 0 || tick.stdout.trim() !== 'NOOP') throw new Error(`无任务池应输出 NOOP\n${describe(tick)}`)
+  })
+
   for (const root of roots) await rm(root, { recursive: true, force: true }).catch(() => {})
 
   const passed = results.filter(item => item.ok).length
@@ -629,8 +665,12 @@ async function main(argv) {
     return 0
   }
   if (opts.action === 'selftest') return selftest()
+  if (opts.action === 'tickCheck') {
+    if (opts.body.length) throw new CliError(1, `--tick-check 不接受额外参数：${opts.body.join(' ')}`)
+    return cmdTickCheck(opts)
+  }
   if (!opts.action) {
-    throw new CliError(1, '缺少动作：请指定 --status / -d / --pass / --selftest（-h 查看用法）。投递新需求请用 task_add。')
+    throw new CliError(1, '缺少动作：请指定 --status / --tick-check / -d / --pass / --selftest（-h 查看用法）。投递新需求请用 task_add。')
   }
   if (opts.action === 'status' && opts.body.length) {
     throw new CliError(1, `--status 不接受额外参数：${opts.body.join(' ')}`)
