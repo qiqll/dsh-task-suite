@@ -381,7 +381,9 @@ async function testRedGreenUncertain() {
   assert.equal(imp.verdict, 'FAIL_UNPARSED', JSON.stringify(imp))
   assert.match(imp.reason, /导入|收集|环境/)
 
-  // 1c：新增非测试路径的 runner 被 baselineBody 丢掉后退化成 `bash .` → 空失败集合不算红。
+  // 1c：TEST_CMD 入口 runner 是新加的脚本，overlayPaths 会把它盖进基线（不再被 baselineBody 丢掉退化成
+  // `bash .`），所以基线跑的就是这个 runner；它跑的 tests/feature.test.mjs 仍 import 修复后才新增的模块
+  // → 基线上 ERR_MODULE_NOT_FOUND，按导入 / 收集错误判 FAIL_UNPARSED（测试没跑起来，不算红）。
   const runner = [
     '#!/bin/bash',
     'out=0',
@@ -396,9 +398,9 @@ async function testRedGreenUncertain() {
   await writeFile(join(dir, 'scripts/run-tests.sh'), runner)
   await chmod(join(dir, 'scripts/run-tests.sh'), 0o755)
   await commit(dir, 'chore(core): T-001 add runner')
-  const degenerate = await verifyTests({ root: dir, startSha: start, testCmd: 'bash scripts/run-tests.sh .', timeoutSec: 60, redGreen: true })
-  assert.equal(degenerate.verdict, 'FAIL_UNPARSED', JSON.stringify(degenerate))
-  assert.match(degenerate.reason, /失败用例 id|收集|环境/)
+  const importBroken = await verifyTests({ root: dir, startSha: start, testCmd: 'bash scripts/run-tests.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(importBroken.verdict, 'FAIL_UNPARSED', JSON.stringify(importBroken))
+  assert.match(importBroken.reason, /导入|收集/)
   await rm(dir, { recursive: true, force: true })
 
   // 只改测试文件、没改源代码 → 基线和工作区行为一样，不能算红。
@@ -535,6 +537,30 @@ async function testRedGreenFalseRed() {
   assert.equal(runner.verdict, 'PASS', JSON.stringify(runner))
   assert.ok(runner.redgreen.attributed.some(id => id.startsWith('tests/new.test.mjs::')), JSON.stringify(runner.redgreen))
   await rm(ru, { recursive: true, force: true })
+
+  // 7) 只给行号的 `test at 文件:12`（没有列号）：上下文文件仍要拿到，否则退回裸名规则。
+  // 测试文件不止一个（还有天然会过的 other.test.mjs），裸用例名无法归因，PASS 只能来自 `test at` 的文件名。
+  const lo = await makeRedGreenProject()
+  const startLo = (await gitText(lo, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(lo, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(lo, 'tests/line-run.sh'), [
+    '#!/bin/bash',
+    'out=0',
+    'for f in tests/*.test.mjs; do',
+    '  [ -e "$f" ] || continue',
+    '  node "$f" 2>/dev/null || { echo "test at $f:12"; echo "✖ $(basename "$f" .test.mjs)"; out=1; }',
+    'done',
+    'exit $out',
+    '',
+  ].join('\n'))
+  await chmod(join(lo, 'tests/line-run.sh'), 0o755)
+  await writeFile(join(lo, 'tests/line-only.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await writeFile(join(lo, 'tests/other.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  await commit(lo, 'fix(core): T-001 line-only test at')
+  const lineOnly = await verifyTests({ root: lo, startSha: startLo, testCmd: 'bash tests/line-run.sh .', timeoutSec: 120, redGreen: true })
+  assert.equal(lineOnly.verdict, 'PASS', JSON.stringify(lineOnly))
+  assert.ok(lineOnly.redgreen.attributed.includes('tests/line-only.test.mjs::line-only'), JSON.stringify(lineOnly.redgreen))
+  await rm(lo, { recursive: true, force: true })
 }
 
 /** 两遍重跑必须各自独立：上一遍留下的状态文件不能把新测试「垫红」（reviewer 第 3 条假绿）。 */
@@ -591,6 +617,12 @@ function testParseFailureEdges() {
   const setup = parseFailures('ERROR tests/test_x.py::test_setup - RuntimeError: boom')
   assert.equal(setup.entries.length, 0, JSON.stringify(setup.entries))
   assert.equal(setup.envErrors.length, 1)
+  // T-034：只给行号的 `test at 文件:12` 也要拿到文件名；带列号的老格式不能被非贪婪正则吃短。
+  const lineOnly = parseFailures('test at tests/line-only.test.mjs:12\n✖ value is 2 (0.5ms)')
+  assert.equal(lineOnly.entries[0].file, 'tests/line-only.test.mjs', JSON.stringify(lineOnly.entries))
+  assert.equal(lineOnly.entries[0].name, 'value is 2')
+  const withCol = parseFailures('test at tests/col.test.mjs:12:5\n✖ value is 2')
+  assert.equal(withCol.entries[0].file, 'tests/col.test.mjs', JSON.stringify(withCol.entries))
 }
 
 /** 第 4 轮第 2、3 条：文件级条目不算归因；unsure 只看新条目（基线本来就有的文件级失败不能把判定拖成 ambiguous）。 */
@@ -3126,10 +3158,10 @@ async function main() {  const tests = [
     ['先红后绿：标记冻结进定义指纹，删掉标记门禁仍生效', testRedGreenDefinitionFrozen],
     ['先红后绿：重启后 current 降级成 v1 形状并删标记，仍判篡改不自动验收', testRedGreenLegacyDowngrade],
     ['先红后绿：pytest 失败 id 精确归属，同文件旧失败不背书', testRedGreenPytest],
-    ['先红后绿：真回归不被误判（cd 子目录 / vitest / node --test / ENOENT / 空格路径 / 自定义 runner）', testRedGreenFalseRed],
+    ['先红后绿：真回归不被误判（cd 子目录 / vitest / node --test / ENOENT / 空格路径 / 自定义 runner / 只给行号的 test at）', testRedGreenFalseRed],
     ['先红后绿：两遍重跑相互隔离，状态文件不垫红', testRedGreenStateLeak],
     ['先红后绿：格式对不上转待决策，不指控 worker', testRedGreenAmbiguous],
-    ['先红后绿：失败 id 解析边界（空格路径 / 用例名含 - / setup ERROR）', testParseFailureEdges],
+    ['先红后绿：失败 id 解析边界（空格路径 / 用例名含 - / setup ERROR / test at 只给行号）', testParseFailureEdges],
     ['先红后绿：文件级失败不算归因，既有文件级失败不拖成待决策', testRedGreenFileLevel],
     ['先红后绿：无法归因不跳门禁、计自动失败且只给一次机会', testRedGreenAmbiguousFlow],
     ['先红后绿：歧义计无进展，第二次按 FAIL_NOT_RED 转阻塞（与文档一致）', testRedGreenAmbiguousNoProgress],
