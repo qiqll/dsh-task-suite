@@ -165,6 +165,10 @@ task_loop action=tick        # 派下一个
 `task_loop action=halt`（保留提交，不回滚）。叫停后继续用 `action=resume`
 （同一任务带断点重派），放回队列用 `action=requeue`。
 
+派发前 `tick` 会检查 git 工作区：有未提交改动时在返回文本里提醒 —— 这些改动在 worker 开工前就存在，
+容易被当成本任务的改动、或让测试基线失真。开启 `requireCleanTree: true` 后改为把待派发任务挂
+「待决策」不派发，清理干净工作区并答复后再 tick 即可恢复。
+
 ## 状态与目录
 
 ```text
@@ -205,7 +209,7 @@ git 仓库里 `task_init` 会把 `.dsh/tasks/` 加入 `.gitignore`；非 git 目
 | `task_add` | 录入 1..N 条，自动判重/ID/依赖/验收 | `items[]`, `source` |
 | `task_status` | 全局视图与下一步建议 | — |
 | `task_list` | 按状态/优先级/关键词筛选 | `status`, `priority`, `query` |
-| `task_show` | 单任务完整简报 | `task_id` |
+| `task_show` | 单任务完整简报；`timeline=true` 给时间线（事件 / 测试证据与输出尾部 / 归档记录） | `task_id`, `timeline` |
 | `task_pick` | 认领任务；auto 返回 worker_prompt | `mode`(auto/manual), `task_id`, `interrupt` |
 | `task_accept` | 机器验收 worker 报告 | `report`, `rollback` |
 | `task_confirm` | 需求方确认 → 归档 | `task_id`, `conclusion`, `gate` |
@@ -280,7 +284,8 @@ BRIEF:
   `-k/--deselect/--ignore/--lf/--collect-only/--passWithNoTests`；
   改动/删除的测试文件必须落在命令路径参数覆盖范围内。
 - **改弱审计**：删除用例、移走文件、skip/xfail、注释断言、断言净减少、
-  测试配置 ignore 都会产生告警；DONE 带告警 → 转「待决策」。
+  测试配置 ignore 都会产生告警；报告 `TEST_CHANGES` 逐条说明了受影响文件 → 只打「⚠ 测试有改动」标记（不默认通过），
+  未说明 → 记验收失败退回待开始（与歧义等其它失败合并成一条，不另挂待决策）。
 - **高风险路径**：认证、支付、迁移、部署、CI、依赖清单等；命中时要求报告写
   `GATE` 与 `ASSUMPTIONS`，否则转人工 review。
 
@@ -297,11 +302,17 @@ BRIEF:
 | `maxNoprog` | `3` | 连续无进展自动停机 |
 | `maxDerivedPerParent` | `3` | 单任务衍生上限 |
 | `maxDerivedDepth` | `2` | 衍生层级上限 |
+| `requireCleanTree` | `false` | 派发前检查工作区：`true` 时有未提交改动就挂「待决策」不派发（默认只在 tick 文本里提醒） |
 | `mode` | `auto` | `auto` / `git` / `file`；强制文件模式可让 git 仓库也走快照 |
 | `snapshotIgnore` | `[]` | 额外排除的相对路径或 `*` glob |
 | `snapshotMaxBytes` | `536870912` | 单次快照体积上限（512MB） |
 | `snapshotMaxFiles` | `20000` | 单次快照文件数上限 |
 | `snapshotKeep` | `10` | 保留最近多少份快照 |
+| `watchdog` | `true` | worker 停滞看门狗开关 |
+| `watchdogIdleMin` | `30` | 输出多少分钟不增长判 `IDLE` |
+| `watchdogSpinMin` | `60` | 多少分钟无新提交/文件变化判 `SPIN` |
+| `watchdogNudgeGraceMin` | `40` | `IDLE` 超出阈值多少分钟后升级为「建议停止」 |
+| `watchdogAutoStopMin` | `0` | 卡住多少分钟后给「该自动停」（0 = 只建议） |
 
 ## 与 Claude 版的差异
 
@@ -324,5 +335,5 @@ CI 在每次 push、PR 和 `v*` tag 上跑同一套四步，配置见 [`.github/
 
 自测覆盖两种模式：
 
-- git：建池/录入/解析、认领、报告解析、DONE 验收与归档、FAIL_NEW 基线比对、测试改弱、inbox、待决策、循环启停、halt/resume/requeue；
-- 非 git：快照认领、快照差异归属、DONE 验收、FAIL_NEW 基线、测试改弱、失败回滚。
+- git：建池/录入/解析、认领、报告解析、DONE 验收与归档（含开工提交 / 定义指纹 / 测试结论 / 输出尾部证据）、FAIL_NEW 基线比对、测试改弱、inbox、待决策、循环启停、halt/resume/requeue、派发前脏文件检查；
+- 非 git：快照认领、快照差异归属、DONE 验收（快照模式的审计证据）、FAIL_NEW 基线、测试改弱、失败回滚。

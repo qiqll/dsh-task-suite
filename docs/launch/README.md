@@ -27,6 +27,7 @@
 | 运行方式 | 同一时刻只跑一个 worker（串行），不宣传并行团队 |
 | 社区 | Discord https://discord.gg/4MrtZUhpxg · 反馈入口 https://github.com/deepseek-ai/deepseek-harness/discussions |
 | 冷启动 | GitHub star = 1（发帖当天自行核对一次，别引用旧数） |
+| 不写的数字 | 归档任务数、打回次数（证明不了人工确认这一步有用，而且每月都在变） |
 
 > 文案里凡是出现「四道关」，顺序固定为 **nonce → 提交归属 → 基线比对 → 改弱审计**。
 > 凡是出现安装命令，写全 `--profile desktop`，不要缩写成 `dsh plugin add`。
@@ -189,7 +190,7 @@ https://qiqll.github.io/dsh-task-suite/?utm_source=<channel>&utm_medium=<medium>
 - **改写而非搬运**：参考素材是另一个项目（claude-task）的文案，渠道格式和叙事顺序借用，事实、命令、链接、产品行为全部换成 `dsh-task-suite` 的。没有保留 claude-task 的 `/plugin install` 命令、`refs/auto-failed/*` 路径、`.claude/` 目录等细节。
 - 同目录的 `channels.md` / `zh.md` / `en.md` / `checklist.md` / `social.md` / `positioning.md` 是 1.1.0 时的旧稿，本次不改写、也不删除，仅作背景参考；以本文件索引的 1.2.2 版本为准。
 - 四道关的表述来自 `README.md` 的「验收与防作弊」一节，并保持 `lib/accept.js` 的实际顺序。
-- 「这个插件自己的开发任务也是这么排的：9 个任务已归档，打回 0 次」原来在即刻稿里，来自 `.dsh/tasks/dev-progress.md` 的统计行（2026-11 时点）。1.2.2 同步时统计已变为「已归档 19 项 · 打回 0 次」，按「数字变了就删掉、不改写成更大的数」的规则已从即刻稿删除。
+- 「这个插件自己的开发任务也是这么排的：N 个任务已归档、零打回」这类统计原来在即刻稿与中英长文里，数字来自 `.dsh/tasks/dev-progress.md` 的统计行（2026-11 时点）。1.2.2 同步时先按「数字变了就删掉、不改写成更大的数」从即刻稿删除；2026-12-04 起长文里的同一句也删掉，并把「不写任务统计」写进口径：零打回只说明没人打回，证明不了「人工确认」这一步有用（Human On Mute 评论 401），回复里也已承诺不再用这个数字开头。已发到 dev.to 的英文版仍带着这句，之后在 Hashnode / Medium 转发或修订时以本仓库版本为准。
 
 ---
 

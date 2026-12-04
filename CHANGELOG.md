@@ -2,6 +2,26 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## Unreleased
+
+### Added
+
+- **派发时记录定义指纹**：`task_loop tick` / `task_pick` / `task_loop resume` 在返回里带 `definition_hash`，`run.log` 的 `DISPATCH` 行也记 `def=<指纹>`；`task-loop` skill 明确要求验收时把它作为 `task_accept` 的 `definition_hash` 传回，自动验收不用再从别处找指纹。
+- **交付审计证据**：机器验收通过后，把开工提交、任务定义指纹、测试结论与测试输出最后 15 行写进 `run.log`（`EVIDENCE` / `EVIDENCE-TAIL` 行，保持「时间 | 文本」单行格式，面板照常解析）并落盘 `auto/evidence/T-0NN.json`；`task_confirm`（含自动验收、超时默认通过、`dsh-task --pass`）归档时把这四项写进 `dev-progress.md` 的归档记录，`task_show timeline=true` 在交付后与归档后都能看到测试输出尾部。证据在重新派发 / 打回 / 归档后清理，不会串到下一轮；文件快照模式的开工提交记为「—（文件快照模式）」。
+- **看门狗 nudge→建议停止的宽限可配置**：新增 `watchdogNudgeGraceMin`（默认 40 分钟，替代写死的 40）。`IDLE` 时输出停摆超过 `watchdogIdleMin + watchdogNudgeGraceMin` 就给出「建议停止」与停机步骤，未到仍只建议 nudge；写 0 / 非数字回落默认 40。
+- **派发前脏文件检查**：`task_loop tick` 在 git 工作区有未提交改动时会在返回文本里提醒 —— 这些改动在 worker 开工前就存在，容易被当成本任务的改动、或让测试基线失真。新增 `requireCleanTree`（默认 `false`）：设为 `true` 时不再派发，而是把待派发的任务挂「待决策」并返回 `action=decision`，同一状况只挂一条；清理工作区并答复后 tick 会自动重新派发。文件快照模式按开工快照比对，不做该检查。
+
+### Fixed
+
+- **未说明的测试改弱不再单独挂决策单**：之前「改弱审计有告警 + 报告 `TEST_CHANGES` 没说清」会压一条 warning 再挂一条「测试改动需确认」决策，先红后绿歧义又挂一条 —— 同一件事停在待决策、要人答两次。现在未说明的改弱直接进 `problems` 记验收失败（退回待开始，worker 补说明后重交即可），与歧义等其它失败合并成同一条；`TEST_CHANGES` 逐条说明过的改弱仍只打「⚠ 测试有改动」标记、不默认通过。
+- **歧义路径的计数、状态与文档对齐**：先红后绿判 `RED_GREEN_AMBIGUOUS` 时，备注记「自动失败×N」但 `noprogDelta=0`，`task_loop` 的无进展计数与看门狗看不到这次停摆；第二次歧义转「阻塞」也与 `task-admin` 写的「按 `FAIL_NOT_RED` 处理」对不上。现在首次歧义同时计一次无进展，第二次不再转「待决策」而是按 `FAIL_NOT_RED` 记失败（与其它失败同一计数：累计两次转「阻塞」并登记人工阻塞），`task-admin` / `task-worker` / `task_accept` 描述与实现三处口径一致。
+- **先红后绿 overlay 不再认参数位上的 shebang 脚本**：之前 `TEST_CMD` 里当参数传的文件只要带 shebang / 可执行位就会被当 runner 盖进基线 —— 源码里带 `#!` 的修复被一起盖进去，基线带着修复跑，真回归被判成「基线就绿」（假 `FAIL_NOT_RED`）。现在只认解释器后第一支脚本（`bash run.sh …` 的 `run.sh`），参数位一律不 overlay。
+- **把 `current.json` 降级成旧版形状不再能关掉红转绿门禁**：重启后删掉 `def_v` / `definition` / `definition_hash`、再删备注里的 `验收方式：红转绿`，之前 `definitionDrift` 会按「旧版记录没有指纹」返回 null 静默放过，门禁随备注一起消失。现在 `CLAIM` / `DISPATCH` 行都记同一任务的 `def` 指纹（`CLAIM` 另记 `nonce` / `def_v` / `redgreen`）；缺失指纹的 `current.json` 只要能对上派发记录（连 `nonce` 一起改也不算），就判「记录被降级 = 篡改」，`task_accept` / `halt` / `resume` / `requeue` / P0 插队全部挂「待决策」、不自动验收。没有派发记录的真正旧版 current 仍按兼容口径不做比对，不会误报。连 `run.log` 一起伪造仍属超出本地信任边界的攻击，不在门禁保证范围内。
+- **自动验收不再被指纹门禁白拒一次**：`task_accept` 没收到 `definition_hash` 时，按插件进程内派发时冻结的副本兜底（worker 只能改文件，改不到内存），仍不从 `current.json` 取；进程重启后没有副本才拒绝验收并提示重新派发。定义被改窄 / `current.json` 被伪造仍按原来的口径挂「待决策」。
+- `tailLines` 先去掉结尾空行再取最后 N 行：命令输出几乎都以换行结尾，之前「最后 15 行」实际只有 14 行（测试输出尾部、基线输出都受影响）。
+- `IDLE` 已超过宽限期时，`WATCHDOG` 行与 `task_status` 返回的建议由「建议 nudge，仍无输出则建议停止」改为「建议停止」，与同一段文本里的停机步骤一致。
+- `dirtyPaths` 改用原始 `git status --porcelain` 输出解析：整段 trim 会吃掉首行状态码前的空格，把 ` M .gitignore` 读成 `gitignore`（开工脏文件清单、验收遗留文件检查与本次派发提醒都会显示错的路径）。
+
 ## 1.2.3 — 2026-12-04
 
 回应 dev.to 读者反馈：验收标准派发后被改窄、证据在本仓库之外、卡住的 worker 吃掉夜间预算。

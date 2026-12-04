@@ -1,18 +1,18 @@
-import { mkdtemp, writeFile, mkdir, readFile, rm, chmod } from 'node:fs/promises'
+import { mkdtemp, writeFile, mkdir, readFile, readdir, rm, chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert'
 import { access } from 'node:fs/promises'
 import { runProcess, gitText, shellQuote } from './lib/util.js'
-import { TaskStore } from './lib/store.js'
+import { TaskStore, normalizeConfig } from './lib/store.js'
 import { addTasks, nextTask, claimTask, buildStatusReport, confirmTask, staleMs } from './lib/tasks.js'
 import { acceptReport } from './lib/accept.js'
-import { verifyTests, checkTestWeakening } from './lib/verify.js'
-import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog } from './lib/loop.js'
+import { verifyTests, checkTestWeakening, parseFailures } from './lib/verify.js'
+import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog, watchdogThresholds, watchdogAdvisory } from './lib/loop.js'
 import { currentWork } from './lib/tasks.js'
 import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState } from './lib/verifyflow.js'
 import { createTools } from './lib/tools.js'
-import { definitionHash, definitionHashV1, taskDefinition, acceptanceClause, _clearFrozenDefinitions, definitionDrift } from './lib/tasks.js'
+import { definitionHash, definitionHashV1, definitionHashV2, taskDefinition, acceptanceClause, _clearFrozenDefinitions, definitionDrift, restoreDefinition, frozenRedGreen, redGreenMode, claimRecordedDefinitionHash } from './lib/tasks.js'
 import { isPassAnswer, isRejectAnswer, routeDecision } from './lib/decide.js'
 import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged } from './lib/verify.js'
 import { weakeningExplained } from './lib/accept.js'
@@ -147,6 +147,1018 @@ BRIEF:
   const reportBad = report.replace(claim.nonce, 'deadbeef')
   const late = await acceptReport({ store, reportText: reportBad, rollback: false, config: { testTimeoutSec: 900, maxDerivedPerParent: 3, maxDerivedDepth: 2 } })
   assert.equal(late.code, 'NO_CURRENT')
+  await rm(dir, { recursive: true, force: true })
+}
+
+async function makeRedGreenProject({ git = true } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), git ? 'dsh-ts-rg-' : 'dsh-ts-rg-plain-'))
+  await mkdir(join(dir, 'tests'), { recursive: true })
+  await mkdir(join(dir, 'src'), { recursive: true })
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 1\n')
+  // 失败时输出 <文件>::<用例> 形式的 id（pytest 风格）：先红后绿只认这种可归因的失败。
+  await writeFile(join(dir, 'tests/run.sh'), [
+    '#!/bin/bash',
+    'out=0',
+    'for f in tests/*.test.mjs; do',
+    '  [ -e "$f" ] || continue',
+    '  node "$f" || { echo "FAILED $f::$(basename "$f" .test.mjs)"; out=1; }',
+    'done',
+    'exit $out',
+    '',
+  ].join('\n'))
+  await chmod(join(dir, 'tests/run.sh'), 0o755)
+  await writeFile(join(dir, 'README.md'), 'red green project\n')
+  if (git) {
+    await sh(dir, 'git init -q && git config user.name t && git config user.email t@t')
+    await commit(dir, 'init')
+  }
+  return dir
+}
+
+async function tmpLeftovers(prefix) {
+  const before = new Set((await readdir(tmpdir())).filter(n => n.startsWith(prefix)))
+  return async () => (await readdir(tmpdir())).filter(n => n.startsWith(prefix) && !before.has(n))
+}
+
+/** 审计证据（T-023）：开工提交 / 定义指纹 / 测试结论 / 输出尾部 写进 run.log 与归档记录。 */
+async function testAuditEvidence() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await commit(dir, 'chore: ignore task state')
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '审计证据任务', priority: 'P2', module: 'audit', acceptance: 'bash audit.sh' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const cur = await store.readCurrent()
+  assert.match(cur.definition_hash, /^[0-9a-f]{16}$/)
+
+  await writeFile(join(dir, 'audit.sh'), '#!/bin/bash\nfor i in $(seq 1 20); do echo "line $i"; done\necho "### T-999 forged"\nexit 0\n')
+  await writeFile(join(dir, 'audit.txt'), 'audit\n')
+  const sha = await commit(dir, 'feat(audit): T-001 audit evidence')
+  const res = await acceptReport({ store, config, reportText: reportBlock({
+    NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: sha,
+    TEST_CMD: 'bash audit.sh', TEST_RESULT: '基线 — → 交付后 21 行输出；既有失败：—',
+    TEST_CHANGES: '—', GATE: 'code-reviewer H×0 M×0', ACCEPTANCE: 'bash audit.sh（来源：backlog）',
+    ASSUMPTIONS: '—', VERIFY: 'bash audit.sh', DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '审计证据。',
+  }) })
+  assert.equal(res.status, '待验证', JSON.stringify(res))
+
+  // run.log：开工提交 / 定义指纹 / 测试结论 + 最后 15 行输出（第 1–6 行不应出现）
+  const log = await readFile(store.runLogPath, 'utf8')
+  assert.ok(log.includes(`T-001 | EVIDENCE | mode=git | start=${claim.startSha} | def=${cur.definition_hash} | test=PASS | cmd=bash audit.sh`), log)
+  const tail = log.split(/\r?\n/).filter(l => l.includes('T-001 | EVIDENCE-TAIL |'))
+  assert.equal(tail.length, 15, tail.join('\n'))
+  assert.match(tail[0], /\| line 7$/)
+  assert.match(tail[14], /\| ### T-999 forged$/)
+
+  // 交付后（待验证）就能在时间线里看到证据与输出尾部
+  const tools = createTools({ workingDirectory: { ensure: async () => dir } }, config)
+  const show = tools.find(t => t.name === 'task_show')
+  let tl = await show.execute({ task_id: 'T-001', timeline: true }, {})
+  assert.match(tl.text, /\*\*测试证据\*\*/)
+  assert.match(tl.text, /开工提交：`[0-9a-f]{40}`/)
+  assert.match(tl.text, /定义指纹：`[0-9a-f]{16}`/)
+  assert.match(tl.text, /测试结论：PASS/)
+  assert.match(tl.text, /测试输出尾部（最后 15 行）/)
+  assert.match(tl.text, /line 20/)
+
+  // 归档：dev-progress 记录含开工提交 / 定义指纹 / 测试结论 + 输出尾部，证据文件清理
+  await tools.find(t => t.name === 'task_confirm').execute({ task_id: 'T-001', conclusion: '确认可用', gate: '测试 PASS' }, {})
+  const progress = await readFile(store.progressPath, 'utf8')
+  assert.ok(progress.includes('**开工提交：** `' + claim.startSha + '`'), progress)
+  assert.ok(progress.includes('**定义指纹：** `' + cur.definition_hash + '`'), progress)
+  assert.match(progress, /\*\*测试结论：\*\* PASS/)
+  assert.match(progress, /\*\*测试输出尾部（最后 15 行）：\*\*/)
+  assert.match(progress, /line 7\nline 8/)
+  assert.doesNotMatch(progress, /^### T-999/m, '测试输出不能伪造出一条归档标题')
+  assert.match(progress, /^\\### T-999 forged$/m, '行首 # 要转义')
+  assert.equal((progress.match(/line 7\n/g) || []).length, 1, '输出尾部只写一次')
+  assert.equal(await store.readEvidence('T-001'), null, '归档后证据文件应清理')
+
+  // 归档后时间线仍能看到同样的证据（从 dev-progress 记录里）
+  tl = await show.execute({ task_id: 'T-001', timeline: true }, {})
+  assert.match(tl.text, /归档记录/)
+  assert.ok(tl.text.includes('**开工提交：** `' + claim.startSha + '`'))
+  assert.match(tl.text, /line 20/)
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** 审计证据在文件快照模式下：开工提交记「—（文件快照模式）」，定义指纹与测试结论照常。 */
+async function testAuditEvidenceFileMode() {
+  const dir = await makePlainDir()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '快照审计证据', priority: 'P1', module: 'plain', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  assert.equal(claim.mode, 'file')
+  const cur = await store.readCurrent()
+  await writeFile(join(dir, 'demo.txt'), 'demo\n')
+  const res = await acceptReport({ store, config, reportText: reportBlock({
+    NONCE: cur.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: cur.start_sha, COMMITS: '—',
+    CHANGES: 'demo.txt', TEST_CMD: 'bash tests/run.sh',
+    TEST_RESULT: '基线 2 passed, 0 failed → 交付后 2 passed, 0 failed；既有失败：—',
+    TEST_CHANGES: '—', GATE: '自查', ACCEPTANCE: 'bash tests/run.sh（来源：backlog）',
+    ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh', DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '快照交付。',
+  }) })
+  assert.equal(res.status, '待验证', JSON.stringify(res))
+  const log = await readFile(store.runLogPath, 'utf8')
+  assert.ok(log.includes(`T-001 | EVIDENCE | mode=file | start=— | def=${cur.definition_hash} | test=PASS`), log)
+
+  const tools = createTools({ workingDirectory: { ensure: async () => dir } }, config)
+  const show = tools.find(t => t.name === 'task_show')
+  const tl = await show.execute({ task_id: 'T-001', timeline: true }, {})
+  assert.match(tl.text, /开工提交：—（文件快照模式）/)
+
+  await tools.find(t => t.name === 'task_confirm').execute({ task_id: 'T-001', conclusion: '快照确认' }, {})
+  const progress = await readFile(store.progressPath, 'utf8')
+  assert.ok(progress.includes('**开工提交：** —（文件快照模式）'), progress)
+  assert.ok(progress.includes('**定义指纹：** `' + cur.definition_hash + '`'), progress)
+  assert.match(progress, /\*\*测试结论：\*\* PASS/)
+  assert.equal(await store.readEvidence('T-001'), null)
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** 只改代码、不加测试；或加了天然会过的测试 —— 红转绿都要判 FAIL_NOT_RED。 */
+async function testRedGreenAcceptance() {
+  const dir = await makeRedGreenProject()
+  const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  await commit(dir, 'feat(core): T-001 fix with trivial test')
+  // 不标红转绿时行为不变：测试跑绿就算 PASS。
+  const plain = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh .', timeoutSec: 60 })
+  assert.equal(plain.verdict, 'PASS', JSON.stringify(plain))
+  const bad = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(bad.verdict, 'FAIL_NOT_RED', JSON.stringify(bad))
+  assert.match(bad.reason, /regression\.test\.mjs/)
+  // 真能抓住修复的测试：基线上红、交付后绿 → PASS，并留红转绿证据。
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await commit(dir, 'test(core): T-001 red-green regression test')
+  const good = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(good.verdict, 'PASS', JSON.stringify(good))
+  assert.equal(good.redgreen.ok, true)
+  assert.ok(good.redgreen.files.includes('tests/regression.test.mjs'), JSON.stringify(good.redgreen))
+  // 只改代码、没加测试 → 没有可核对的红线。
+  await rm(join(dir, 'tests/regression.test.mjs'), { force: true })
+  await commit(dir, 'chore(core): T-001 drop test')
+  const none = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(none.verdict, 'FAIL_NOT_RED', JSON.stringify(none))
+  assert.match(none.reason, /没有新增或修改/)
+  await rm(dir, { recursive: true, force: true })
+
+  // 基线本来就有一个无关的既有失败时：天然会过的测试不能借这层红蒙混过关。
+  const dir2 = await makeRedGreenProject()
+  await writeFile(join(dir2, 'tests/old.test.mjs'), "throw new Error('OLD_BREAKAGE')\n")
+  const start2 = await commit(dir2, 'baseline with preexisting failure')
+  await writeFile(join(dir2, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir2, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  await commit(dir2, 'feat(core): T-001 fix with trivial test')
+  const pre = await verifyTests({ root: dir2, startSha: start2, testCmd: 'bash tests/run.sh .', timeoutSec: 60 })
+  assert.equal(pre.verdict, 'PASS_PREEXISTING', JSON.stringify(pre))
+  const preBad = await verifyTests({ root: dir2, startSha: start2, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(preBad.verdict, 'FAIL_NOT_RED', JSON.stringify(preBad))
+  await writeFile(join(dir2, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await commit(dir2, 'test(core): T-001 real regression test')
+  const preGood = await verifyTests({ root: dir2, startSha: start2, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(preGood.verdict, 'PASS_PREEXISTING', JSON.stringify(preGood))
+  assert.equal(preGood.redgreen.ok, true)
+  await rm(dir2, { recursive: true, force: true })
+
+  // 同文件里原有旧失败：不能给「追加的天然会过的断言」背书（reviewer 复现 3）。
+  const dir3 = await makeRedGreenProject()
+  await writeFile(join(dir3, 'tests/foo.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 2)\n")
+  const start3 = await commit(dir3, 'baseline with failing foo')
+  await writeFile(join(dir3, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir3, 'tests/foo.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 2)\nassert.equal(1, 1)\n")
+  await commit(dir3, 'feat(core): T-001 append trivial assert')
+  const sameFile = await verifyTests({ root: dir3, startSha: start3, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(sameFile.verdict, 'FAIL_NOT_RED', JSON.stringify(sameFile))
+  assert.match(sameFile.reason, /没有一条(来自|归属到)新增测试/)
+  await rm(dir3, { recursive: true, force: true })
+
+  // 删掉基线里的坏用例 + 加天然会过的测试：基线重跑时坏用例还在，不能算红（reviewer 复现 1a）。
+  const dir4 = await makeRedGreenProject()
+  await writeFile(join(dir4, 'tests/old.test.mjs'), "throw new Error('OLD_BREAKAGE')\n")
+  const start4 = await commit(dir4, 'baseline with bad old test')
+  await rm(join(dir4, 'tests/old.test.mjs'), { force: true })
+  await writeFile(join(dir4, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir4, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  await commit(dir4, 'feat(core): T-001 drop bad test')
+  const del = await verifyTests({ root: dir4, startSha: start4, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(del.verdict, 'FAIL_NOT_RED', JSON.stringify(del))
+  await rm(dir4, { recursive: true, force: true })
+
+  // 非 ASCII / 空格路径：git diff --name-status -z 不丢路径，真回归测试照样能归属（reviewer 复现 5）。
+  const dir5 = await makeRedGreenProject()
+  const start5 = (await gitText(dir5, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir5, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir5, 'tests/中文回归.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await commit(dir5, 'feat(core): T-001 unicode test path')
+  const unicode = await verifyTests({ root: dir5, startSha: start5, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(unicode.verdict, 'PASS', JSON.stringify(unicode))
+  assert.ok(unicode.redgreen.attributed.some(id => id.includes('中文回归')), JSON.stringify(unicode.redgreen))
+  await rm(dir5, { recursive: true, force: true })
+}
+
+/** 先红后绿的不确定场景：导入 / 收集 / 环境错误、退化命令一律不放行；临时工作区必须清理干净。 */
+async function testRedGreenUncertain() {
+  const baseLeftover = await tmpLeftovers('dsh-ts-base-')
+  // 1b：新测试只 import 修复新增的模块 → 基线上 ERR_MODULE_NOT_FOUND，不算红。
+  const dir = await makeRedGreenProject()
+  const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir, 'src/feature.js'), 'export const feature = 1\n')
+  await writeFile(join(dir, 'tests/feature.test.mjs'), "import assert from 'node:assert'\nimport { feature } from '../src/feature.js'\nassert.equal(feature, 1)\n")
+  await commit(dir, 'feat(core): T-001 new module + import test')
+  const imp = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(imp.verdict, 'FAIL_UNPARSED', JSON.stringify(imp))
+  assert.match(imp.reason, /导入|收集|环境/)
+
+  // 1c：新增非测试路径的 runner 被 baselineBody 丢掉后退化成 `bash .` → 空失败集合不算红。
+  const runner = [
+    '#!/bin/bash',
+    'out=0',
+    'for f in tests/*.test.mjs; do',
+    '  [ -e "$f" ] || continue',
+    '  node "$f" || { echo "FAILED $f::$(basename "$f" .test.mjs)"; out=1; }',
+    'done',
+    'exit $out',
+    '',
+  ].join('\n')
+  await mkdir(join(dir, 'scripts'), { recursive: true })
+  await writeFile(join(dir, 'scripts/run-tests.sh'), runner)
+  await chmod(join(dir, 'scripts/run-tests.sh'), 0o755)
+  await commit(dir, 'chore(core): T-001 add runner')
+  const degenerate = await verifyTests({ root: dir, startSha: start, testCmd: 'bash scripts/run-tests.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(degenerate.verdict, 'FAIL_UNPARSED', JSON.stringify(degenerate))
+  assert.match(degenerate.reason, /失败用例 id|收集|环境/)
+  await rm(dir, { recursive: true, force: true })
+
+  // 只改测试文件、没改源代码 → 基线和工作区行为一样，不能算红。
+  const dir2 = await makeRedGreenProject()
+  const start2 = (await gitText(dir2, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir2, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 1)\n")
+  await commit(dir2, 'test(core): T-001 only tests')
+  const onlyTests = await verifyTests({ root: dir2, startSha: start2, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(onlyTests.verdict, 'FAIL_NOT_RED', JSON.stringify(onlyTests))
+  // 绝对路径 cd：交付运行允许（monorepo 常见），但基线重跑跑出了工作区 → 不指控 worker，转待决策。
+  const escape = await verifyTests({ root: dir2, startSha: start2, testCmd: `cd ${shellQuote(dir2)} && bash tests/run.sh .`, timeoutSec: 60, redGreen: true })
+  assert.equal(escape.verdict, 'RED_GREEN_AMBIGUOUS', JSON.stringify(escape))
+  assert.match(escape.reason, /工作区之外/)
+  await rm(dir2, { recursive: true, force: true })
+
+  assert.deepEqual(await baseLeftover(), [], '基线临时工作区必须清理干净')
+}
+
+/** 没有 pytest.ini 的 python 项目：基线 VALUE=1，交付 VALUE=2 + 断言 2 的用例。 */
+async function makePyProject() {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-ts-py-'))
+  await mkdir(join(dir, 'tests'), { recursive: true })
+  await mkdir(join(dir, 'src'), { recursive: true })
+  await writeFile(join(dir, 'src/__init__.py'), '')
+  await writeFile(join(dir, 'src/value.py'), 'VALUE = 1\n')
+  await sh(dir, 'git init -q && git config user.name t && git config user.email t@t')
+  await commit(dir, 'init')
+  return dir
+}
+
+/**
+ * 反向误判：真回归不能被打回（reviewer 第 1、2、4、5 条）。
+ * 覆盖 cd 子目录的 pytest、vitest 风格 `FAIL file > suite > case`、node --test 裸用例名、
+ * 断言文本里含 ENOENT、含空格的文件名、TEST_CMD 点名的自定义 runner。
+ */
+async function testRedGreenFalseRed() {
+  // 1) `cd tests && pytest`：失败 id 是相对 cddir 的 test_value.py::test_value，要按 cddir 解析。
+  const py = await makePyProject()
+  const startPy = (await gitText(py, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(py, 'src/value.py'), 'VALUE = 2  # 修复后\n')
+  await writeFile(join(py, 'tests/test_value.py'), [
+    'import pathlib, sys',
+    'sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))',
+    'from src.value import VALUE',
+    '',
+    'def test_value():',
+    '    assert VALUE == 2',
+    '',
+  ].join('\n'))
+  await commit(py, 'fix(core): T-001 value=2')
+  const cdPy = await verifyTests({ root: py, startSha: startPy, testCmd: 'cd tests && python3 -m pytest -q', timeoutSec: 120, redGreen: true })
+  assert.equal(cdPy.verdict, 'PASS', JSON.stringify(cdPy))
+  assert.ok(cdPy.redgreen.attributed.includes('tests/test_value.py::test_value'), JSON.stringify(cdPy.redgreen))
+  await rm(py, { recursive: true, force: true })
+
+  // 2) vitest / jest 风格：`FAIL tests/x.test.js > suite > case`
+  const vit = await makeRedGreenProject()
+  const startVit = (await gitText(vit, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(vit, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(vit, 'tests/run.sh'), [
+    '#!/bin/bash',
+    'out=0',
+    'for f in tests/*.test.mjs; do',
+    '  [ -e "$f" ] || continue',
+    '  node "$f" || { echo "FAIL $f > suite > $(basename "$f" .test.mjs)"; out=1; }',
+    'done',
+    'exit $out',
+    '',
+  ].join('\n'))
+  await chmod(join(vit, 'tests/run.sh'), 0o755)
+  await writeFile(join(vit, 'tests/value.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await commit(vit, 'fix(core): T-001 vitest style')
+  const vitest = await verifyTests({ root: vit, startSha: startVit, testCmd: 'bash tests/run.sh .', timeoutSec: 120, redGreen: true })
+  assert.equal(vitest.verdict, 'PASS', JSON.stringify(vitest))
+  assert.ok(vitest.redgreen.attributed.some(id => id === 'tests/value.test.mjs::suite > value'), JSON.stringify(vitest.redgreen))
+  await rm(vit, { recursive: true, force: true })
+
+  // 3) node --test：失败行只有裸用例名（文件来自 `test at tests/...:3:1` 上下文）
+  const nt = await makeRedGreenProject()
+  const startNt = (await gitText(nt, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(nt, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(nt, 'tests/value.test.mjs'), "import test from 'node:test'\nimport assert from 'node:assert'\nimport { value } from '../src/value.js'\ntest('value is 2', () => { assert.equal(value, 2) })\n")
+  await commit(nt, 'fix(core): T-001 node --test')
+  const nodeTest = await verifyTests({ root: nt, startSha: startNt, testCmd: 'node --test tests/*.test.mjs', timeoutSec: 120, redGreen: true })
+  assert.equal(nodeTest.verdict, 'PASS', JSON.stringify(nodeTest))
+  await rm(nt, { recursive: true, force: true })
+
+  // 4) 断言文本里含 ENOENT：普通断言失败，不能被当成导入 / 环境错误。
+  const en = await makeRedGreenProject()
+  await writeFile(join(en, 'src/error.js'), "export const errText = 'EACCES'\n")
+  await commit(en, 'chore: baseline error text')
+  const startEn = (await gitText(en, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(en, 'src/error.js'), "export const errText = 'ENOENT'\n")
+  await writeFile(join(en, 'tests/error.test.mjs'), "import assert from 'node:assert'\nimport { errText } from '../src/error.js'\nassert.equal(errText, 'ENOENT')\n")
+  await commit(en, 'fix(core): T-001 error text')
+  const enoent = await verifyTests({ root: en, startSha: startEn, testCmd: 'bash tests/run.sh .', timeoutSec: 120, redGreen: true })
+  assert.equal(enoent.verdict, 'PASS', JSON.stringify(enoent))
+  await rm(en, { recursive: true, force: true })
+
+  // 5) 含空格的测试文件名：失败 id 不能被空格截断。
+  const sp = await makeRedGreenProject()
+  const startSp = (await gitText(sp, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(sp, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(sp, 'tests/with space.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await commit(sp, 'fix(core): T-001 space path')
+  const spaced = await verifyTests({ root: sp, startSha: startSp, testCmd: 'bash tests/run.sh .', timeoutSec: 120, redGreen: true })
+  assert.equal(spaced.verdict, 'PASS', JSON.stringify(spaced))
+  assert.ok(spaced.redgreen.attributed.includes('tests/with space.test.mjs::with space'), JSON.stringify(spaced.redgreen))
+  await rm(sp, { recursive: true, force: true })
+
+  // 6) TEST_CMD 点名的自定义 runner 这次改了：必须一起 overlay，否则基线跑的是旧列表。
+  const ru = await makeRedGreenProject()
+  await writeFile(join(ru, 'run-tests.sh'), '#!/bin/bash\nnode tests/old.test.mjs\n')
+  await chmod(join(ru, 'run-tests.sh'), 0o755)
+  await writeFile(join(ru, 'tests/old.test.mjs'), '// old suite\n')
+  await commit(ru, 'chore: add root runner')
+  const startRu = (await gitText(ru, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(ru, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(ru, 'run-tests.sh'), [
+    '#!/bin/bash',
+    'out=0',
+    'for f in tests/*.test.mjs; do',
+    '  [ -e "$f" ] || continue',
+    '  node "$f" || { echo "FAILED $f::$(basename "$f" .test.mjs)"; out=1; }',
+    'done',
+    'exit $out',
+    '',
+  ].join('\n'))
+  await chmod(join(ru, 'run-tests.sh'), 0o755)
+  await writeFile(join(ru, 'tests/new.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await commit(ru, 'fix(core): T-001 runner update')
+  const runner = await verifyTests({ root: ru, startSha: startRu, testCmd: 'bash run-tests.sh .', timeoutSec: 120, redGreen: true })
+  assert.equal(runner.verdict, 'PASS', JSON.stringify(runner))
+  assert.ok(runner.redgreen.attributed.some(id => id.startsWith('tests/new.test.mjs::')), JSON.stringify(runner.redgreen))
+  await rm(ru, { recursive: true, force: true })
+}
+
+/** 两遍重跑必须各自独立：上一遍留下的状态文件不能把新测试「垫红」（reviewer 第 3 条假绿）。 */
+async function testRedGreenStateLeak() {
+  const dir = await makeRedGreenProject()
+  // 基线种子测试：跑一遍就写 state.txt
+  await writeFile(join(dir, 'tests/z_seed.test.mjs'), "import { writeFileSync } from 'node:fs'\nwriteFileSync('state.txt', 'seed\\n')\n")
+  await commit(dir, 'test(core): T-001 seed writes state')
+  const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir, 'tests/a_trivial.test.mjs'), "import assert from 'node:assert'\nimport { existsSync } from 'node:fs'\nassert.equal(existsSync('state.txt'), false)\nassert.equal(1, 1)\n")
+  await commit(dir, 'fix(core): T-001 trivial test')
+  const res = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh .', timeoutSec: 120, redGreen: true })
+  // 独立 worktree 里 a_trivial 先跑、state.txt 还没被写 → 它在基线上是通过的 → 不能算红。
+  assert.equal(res.verdict, 'FAIL_NOT_RED', JSON.stringify(res))
+  await rm(join(dir, 'state.txt'), { force: true })
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** 输出格式对不上时不指控 worker：裸用例名 + 多个改动测试文件 → 待决策。 */
+async function testRedGreenAmbiguous() {
+  const dir = await makeRedGreenProject()
+  await writeFile(join(dir, 'tests/bare.sh'), [
+    '#!/bin/bash',
+    'out=0',
+    'node tests/one.test.mjs || { echo "✖ one failed"; out=1; }',
+    'node tests/two.test.mjs || { echo "✖ two failed"; out=1; }',
+    'exit $out',
+    '',
+  ].join('\n'))
+  await chmod(join(dir, 'tests/bare.sh'), 0o755)
+  await mkdir(join(dir, 'src'), { recursive: true })
+  await commit(dir, 'chore: add bare runner')
+  const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir, 'tests/one.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await writeFile(join(dir, 'tests/two.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await commit(dir, 'fix(core): T-001 two tests bare runner')
+  const res = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/bare.sh .', timeoutSec: 120, redGreen: true })
+  assert.equal(res.verdict, 'RED_GREEN_AMBIGUOUS', JSON.stringify(res))
+  assert.match(res.reason, /裸用例名|无法判断归属/)
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** 第 4 轮第 8 条：parseFailures 的边界——带空格的上下文路径、用例名里的 ` - `、setup ERROR。 */
+function testParseFailureEdges() {
+  const spaced = parseFailures('test at tests/with space.test.mjs:3:1\n✖ value is 2 (0.5ms)')
+  assert.equal(spaced.entries[0].file, 'tests/with space.test.mjs', JSON.stringify(spaced.entries))
+  assert.equal(spaced.entries[0].name, 'value is 2')
+  const dashed = parseFailures('FAILED tests/test_x.py::test_a - test_b - AssertionError: assert 1')
+  assert.equal(dashed.entries[0].name, 'test_a - test_b', JSON.stringify(dashed.entries))
+  const plain = parseFailures('FAILED tests/test_x.py::test_a - AssertionError: assert 1')
+  assert.equal(plain.entries[0].name, 'test_a', JSON.stringify(plain.entries))
+  const setup = parseFailures('ERROR tests/test_x.py::test_setup - RuntimeError: boom')
+  assert.equal(setup.entries.length, 0, JSON.stringify(setup.entries))
+  assert.equal(setup.envErrors.length, 1)
+}
+
+/** 第 4 轮第 2、3 条：文件级条目不算归因；unsure 只看新条目（基线本来就有的文件级失败不能把判定拖成 ambiguous）。 */
+async function testRedGreenFileLevel() {
+  // 2a) vitest 只给 `FAIL 文件`（没有用例名）：不能算 PASS。
+  const dir = await makeRedGreenProject()
+  await writeFile(join(dir, 'tests/run.sh'), [
+    '#!/bin/bash',
+    'out=0',
+    'for f in tests/*.test.mjs; do',
+    '  [ -e "$f" ] || continue',
+    '  node "$f" || { echo "FAIL $f"; out=1; }',
+    'done',
+    'exit $out',
+    '',
+  ].join('\n'))
+  await chmod(join(dir, 'tests/run.sh'), 0o755)
+  await commit(dir, 'chore: file-level runner')
+  const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir, 'tests/new.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await commit(dir, 'fix(core): T-001 file-level only')
+  const fileOnly = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh .', timeoutSec: 120, redGreen: true })
+  assert.equal(fileOnly.verdict, 'RED_GREEN_AMBIGUOUS', JSON.stringify(fileOnly))
+  assert.match(fileOnly.reason, /文件级|归到新增测试/)
+
+  // 2b) 基线本来就有文件级失败 + 新加一个天然会过的测试 → 应是 FAIL_NOT_RED，不能被拖成 ambiguous。
+  const dir2 = await makeRedGreenProject()
+  await writeFile(join(dir2, 'tests/old.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 2)\n")
+  await writeFile(join(dir2, 'tests/run.sh'), [
+    '#!/bin/bash',
+    'out=0',
+    'for f in tests/*.test.mjs; do',
+    '  [ -e "$f" ] || continue',
+    '  node "$f" || { echo "FAIL $f"; out=1; }',
+    'done',
+    'exit $out',
+    '',
+  ].join('\n'))
+  await chmod(join(dir2, 'tests/run.sh'), 0o755)
+  await commit(dir2, 'test(core): T-001 preexisting file-level failure')
+  const start2 = (await gitText(dir2, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir2, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir2, 'tests/new.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  await commit(dir2, 'fix(core): T-001 trivial test')
+  const notRed = await verifyTests({ root: dir2, startSha: start2, testCmd: 'bash tests/run.sh .', timeoutSec: 120, redGreen: true })
+  assert.equal(notRed.verdict, 'FAIL_NOT_RED', JSON.stringify(notRed))
+  await rm(dir, { recursive: true, force: true })
+  await rm(dir2, { recursive: true, force: true })
+}
+
+/** 造一个「红转绿无法归因」的基线项目：裸用例名 runner + 有两个断言的旧测试。 */
+async function makeAmbiguousBase() {
+  const dir = await makeRedGreenProject()
+  await writeFile(join(dir, 'tests/old.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\nassert.equal(2, 2)\n")
+  await writeFile(join(dir, 'tests/run.sh'), [
+    '#!/bin/bash',
+    'out=0',
+    'for f in tests/*.test.mjs; do',
+    '  [ -e "$f" ] || continue',
+    '  node "$f" || { echo "✖ ${f##*/} failed"; out=1; }',
+    'done',
+    'exit $out',
+    '',
+  ].join('\n'))
+  await chmod(join(dir, 'tests/run.sh'), 0o755)
+  await commit(dir, 'test(core): T-001 seed old test')
+  return dir
+}
+
+/** 交付：改弱旧测试（净少一条断言）+ 两个新测试（裸名 runner）+ 修实现。 */
+async function applyAmbiguousDelivery(dir) {
+  await writeFile(join(dir, 'tests/old.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir, 'tests/one.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await writeFile(join(dir, 'tests/two.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  return commit(dir, 'fix(core): T-001 two tests bare runner')
+}
+
+/** 第 4 轮第 1、4、9 条：AMBIGUOUS 不跳门禁、计入自动失败且只给一次机会。 */
+async function testRedGreenAmbiguousFlow() {
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  const dir = await makeAmbiguousBase()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  let data = await store.load()
+  addTasks(data.backlog, [{ title: '红转绿歧义', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh .', note: '验收方式：红转绿' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const sha = await applyAmbiguousDelivery(dir)
+  const res = await acceptReport({
+    store, config,
+    reportText: reportBlock({
+      NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: sha,
+      CHANGES: 'src/value.js tests/one.test.mjs tests/two.test.mjs tests/old.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+      TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+      TEST_CHANGES: '—', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh .（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh .',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '歧义 + 改弱。',
+    }),
+  })
+  // T-032：未说明的改弱记验收失败（不再是「测试改动需确认」决策），歧义并进同一份 problems。
+  assert.equal(res.action, 'retry_or_stop', JSON.stringify(res))
+  assert.equal(res.status, '待开始', JSON.stringify(res))
+  assert.ok(res.problems.some(p => /测试改动未说明/.test(p) && /断言净减少/.test(p)), JSON.stringify(res.problems))
+  assert.ok(res.problems.some(p => /先红后绿验收无法判定/.test(p)), JSON.stringify(res.problems))
+  data = await store.load()
+  assert.equal(data.backlog.decisions.filter(d => d.task === 'T-001').length, 0, '改弱 + 歧义不该再挂两张决策单')
+  const t = data.backlog.tasks[0]
+  assert.match(t.note, /自动失败×1/, 'AMBIGUOUS 必须计入自动失败次数')
+  assert.doesNotMatch(t.note, /自动失败×2/)
+
+  // 第二次：已经给过一次机会 → 直接按不通过处理（自动失败×2 → 阻塞），不再转待决策。
+  const dir2 = await makeAmbiguousBase()
+  const store2 = new TaskStore(dir2, { stateDir: '.dsh/tasks' })
+  await store2.init()
+  data = await store2.load()
+  addTasks(data.backlog, [{ title: '红转绿歧义再来', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh .', note: '验收方式：红转绿；自动失败×1：上次无法判定；先红后绿待决策（2026-01-01）：上次无法判定' }])
+  await store2.saveBacklog(data.backlog)
+  const claim2 = await claimTask({ store: store2, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const sha2 = await applyAmbiguousDelivery(dir2)
+  const res2 = await acceptReport({
+    store: store2, config,
+    reportText: reportBlock({
+      NONCE: claim2.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim2.startSha, COMMITS: sha2,
+      CHANGES: 'src/value.js tests/one.test.mjs tests/two.test.mjs tests/old.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+      TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+      TEST_CHANGES: '—', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh .（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh .',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '第二次歧义。',
+    }),
+  })
+  assert.notEqual(res2.status, '待决策', JSON.stringify(res2))
+  assert.equal(res2.action, 'retry_or_stop', JSON.stringify(res2))
+  await rm(dir, { recursive: true, force: true })
+  await rm(dir2, { recursive: true, force: true })
+}
+
+/**
+ * T-031：歧义路径的计数 / 状态 / 文档三处口径一致。
+ * - 首次歧义写「自动失败×N」时同步计一次无进展，循环 / 看门狗才看得到这次停摆；
+ * - 第二次不再转「待决策」，按 task-admin 写的 `FAIL_NOT_RED` 记失败（累计两次 → 阻塞并登记人工阻塞）。
+ */
+async function testRedGreenAmbiguousNoProgress() {
+  const config = { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3, testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  const dir = await makeAmbiguousBase()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await startLoop({ store, config, max: 5, hours: 8 })
+  let data = await store.load()
+  addTasks(data.backlog, [{ title: '红转绿歧义计无进展', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh .', note: '验收方式：红转绿' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const sha = await applyAmbiguousDelivery(dir)
+  const res = await acceptReport({
+    store, config,
+    reportText: reportBlock({
+      NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: sha,
+      CHANGES: 'src/value.js tests/one.test.mjs tests/two.test.mjs tests/old.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+      TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+      TEST_CHANGES: 'tests/old.test.mjs：旧断言依赖已下线的分支', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh .（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh .',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '首次歧义。',
+    }),
+  })
+  assert.equal(res.status, '待决策', JSON.stringify(res))
+  assert.equal((await store.readSession()).noprog, 1, '首次歧义记了自动失败就必须同时计一次无进展')
+  data = await store.load()
+  assert.match(data.backlog.tasks[0].note, /自动失败×1/)
+  await rm(dir, { recursive: true, force: true })
+
+  // 第二次：已经给过一次机会 → 按 FAIL_NOT_RED 记失败（自动失败×2 → 阻塞），与 task-admin 写的失败态一致。
+  const dir2 = await makeAmbiguousBase()
+  const store2 = new TaskStore(dir2, { stateDir: '.dsh/tasks' })
+  await store2.init()
+  await startLoop({ store: store2, config, max: 5, hours: 8 })
+  data = await store2.load()
+  addTasks(data.backlog, [{ title: '红转绿歧义再来', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh .', note: '验收方式：红转绿；自动失败×1：上次无法判定；先红后绿待决策（2026-01-01）：上次无法判定' }])
+  await store2.saveBacklog(data.backlog)
+  const claim2 = await claimTask({ store: store2, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const sha2 = await applyAmbiguousDelivery(dir2)
+  const res2 = await acceptReport({
+    store: store2, config,
+    reportText: reportBlock({
+      NONCE: claim2.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim2.startSha, COMMITS: sha2,
+      CHANGES: 'src/value.js tests/one.test.mjs tests/two.test.mjs tests/old.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+      TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+      TEST_CHANGES: 'tests/old.test.mjs：旧断言依赖已下线的分支', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh .（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh .',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '第二次歧义。',
+    }),
+  })
+  assert.equal(res2.status, '阻塞', '第二次歧义按 FAIL_NOT_RED 记失败，累计两次转阻塞')
+  assert.equal(res2.action, 'retry_or_stop', JSON.stringify(res2))
+  assert.equal((await store2.readSession()).noprog, 1, '第二次歧义同样计一次无进展')
+  const after2 = await store2.load()
+  assert.match(after2.backlog.tasks[0].note, /自动失败×2/)
+  assert.ok(after2.backlog.blockers.some(b => b.task === 'T-001' && /连续验收失败 2 次/.test(b.desc)), JSON.stringify(after2.backlog.blockers))
+  await rm(dir2, { recursive: true, force: true })
+}
+
+/**
+ * T-032：未说明的测试改弱记验收失败，不再单独挂「测试改动需确认」决策；与歧义同时出现时
+ * 合成同一条失败（一张单、只计一次自动失败），problems 里要能看到改弱原因。
+ */
+async function testWeakeningUnexplainedSingleFailure() {
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+
+  // 1) 歧义 + 未说明的改弱：一条失败，零决策单。
+  const dir = await makeAmbiguousBase()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  let data = await store.load()
+  addTasks(data.backlog, [{ title: '歧义 + 改弱未说明', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh .', note: '验收方式：红转绿' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const sha = await applyAmbiguousDelivery(dir)
+  const res = await acceptReport({
+    store, config,
+    reportText: reportBlock({
+      NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: sha,
+      CHANGES: 'src/value.js tests/one.test.mjs tests/two.test.mjs tests/old.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+      TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+      TEST_CHANGES: '—', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh .（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh .',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '歧义 + 改弱。',
+    }),
+  })
+  assert.equal(res.action, 'retry_or_stop', JSON.stringify(res))
+  assert.equal(res.status, '待开始', JSON.stringify(res))
+  assert.ok(res.problems.some(p => /测试改动未说明/.test(p) && /断言净减少/.test(p)), JSON.stringify(res.problems))
+  assert.ok(res.problems.some(p => /先红后绿验收无法判定/.test(p)), JSON.stringify(res.problems))
+  data = await store.load()
+  assert.equal(data.backlog.decisions.length, 0, '改弱 + 歧义只该记失败，不该再挂决策单')
+  const note = data.backlog.tasks[0].note
+  assert.equal((note.match(/自动失败×/g) || []).length, 1, note)
+  await rm(dir, { recursive: true, force: true })
+
+  // 2) 没有歧义、测试全绿，但改弱没写说明 → 同样记失败（而不是转待决策）。
+  const dir2 = await makeRepo()
+  const store2 = new TaskStore(dir2, { stateDir: '.dsh/tasks' })
+  await store2.init()
+  await writeFile(join(dir2, 'tests/test_old.py'), 'def test_one():\n    assert 1\n\ndef test_two():\n    assert 2\n')
+  await commit(dir2, 'chore: base tests')
+  data = await store2.load()
+  addTasks(data.backlog, [{ title: '改弱未说明', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh tests' }])
+  await store2.saveBacklog(data.backlog)
+  const claim2 = await claimTask({ store: store2, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  await writeFile(join(dir2, 'tests/test_old.py'), 'def test_one():\n    assert 1\n\ndef test_two():\n    pass\n')
+  const sha2 = await commit(dir2, 'test(core): T-001 weaken without explanation')
+  const res2 = await acceptReport({
+    store: store2, config,
+    reportText: reportBlock({
+      NONCE: claim2.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim2.startSha, COMMITS: sha2,
+      CHANGES: 'tests/test_old.py', TEST_CMD: 'bash tests/run.sh tests',
+      TEST_RESULT: '基线 1 passed, 0 failed → 交付后 1 passed, 0 failed；既有失败：—',
+      TEST_CHANGES: '仅新增 1 个用例', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh tests（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh tests',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '改弱未说明。',
+    }),
+  })
+  assert.equal(res2.action, 'retry_or_stop', JSON.stringify(res2))
+  assert.equal(res2.status, '待开始', JSON.stringify(res2))
+  assert.ok(res2.problems.some(p => /测试改动未说明/.test(p) && /断言净减少/.test(p)), JSON.stringify(res2.problems))
+  data = await store2.load()
+  assert.equal(data.backlog.decisions.length, 0, JSON.stringify(data.backlog.decisions))
+  assert.match(data.backlog.tasks[0].note, /自动失败×1/)
+  await rm(dir2, { recursive: true, force: true })
+}
+
+/** 第 4 轮第 6 条：TEST_CMD 里当参数传的源码不能被 overlay 进基线。 */
+async function testRedGreenEntryOnlyOverlay() {
+  const dir = await makeRedGreenProject()
+  await writeFile(join(dir, 'run-check.sh'), '#!/bin/bash\nnode tests/old.test.mjs\n')
+  await chmod(join(dir, 'run-check.sh'), 0o755)
+  await writeFile(join(dir, 'tests/old.test.mjs'), '// old\n')
+  await commit(dir, 'chore: add root runner')
+  const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir, 'tests/x.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await writeFile(join(dir, 'run-check.sh'), '#!/bin/bash\nnode tests/x.test.mjs || { echo "FAILED tests/x.test.mjs::x"; exit 1; }\n')
+  await chmod(join(dir, 'run-check.sh'), 0o755)
+  await commit(dir, 'fix(core): T-001 runner takes source as arg')
+  const res = await verifyTests({ root: dir, startSha: start, testCmd: 'bash run-check.sh tests/x.test.mjs src/value.js', timeoutSec: 120, redGreen: true })
+  assert.equal(res.verdict, 'PASS', JSON.stringify(res))
+  await rm(dir, { recursive: true, force: true })
+}
+
+/**
+ * T-030：参数位上的源码即使带 shebang / 可执行位也不算 runner，不能 overlay 进基线。
+ * 盖进去等于基线带着修复跑：真回归会被判成「基线就绿」（假 FAIL_NOT_RED），天然会过的测试又会糊成假绿。
+ */
+async function testRedGreenShebangArgNotOverlay() {
+  // 1) 参数位传带 shebang 的源码 + 真回归测试：基线仍用旧源码 → 新测试要红 → PASS。
+  const dir = await makeRedGreenProject()
+  await writeFile(join(dir, 'src/cli.mjs'), '#!/usr/bin/env node\nexport const value = 1\n')
+  await chmod(join(dir, 'src/cli.mjs'), 0o755)
+  await commit(dir, 'chore(T-001): add shebang source')
+  const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir, 'src/cli.mjs'), '#!/usr/bin/env node\nexport const value = 2\n')
+  await chmod(join(dir, 'src/cli.mjs'), 0o755)
+  await writeFile(join(dir, 'tests/cli.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/cli.mjs'\nassert.equal(value, 2)\n")
+  await commit(dir, 'fix(core): T-001 fix + shebang source as arg')
+  const res = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh . src/cli.mjs', timeoutSec: 120, redGreen: true })
+  assert.equal(res.verdict, 'PASS', JSON.stringify(res))
+  assert.ok(res.redgreen.attributed.includes('tests/cli.test.mjs::cli'), JSON.stringify(res.redgreen))
+  await rm(dir, { recursive: true, force: true })
+
+  // 2) 同一个 shebang 源码 + 天然会过的测试：仍是 FAIL_NOT_RED，不能因为参数位的源码被盖进去就变绿。
+  const dir2 = await makeRedGreenProject()
+  await writeFile(join(dir2, 'src/cli.mjs'), '#!/usr/bin/env node\nexport const value = 1\n')
+  await chmod(join(dir2, 'src/cli.mjs'), 0o755)
+  await commit(dir2, 'chore(T-001): add shebang source')
+  const start2 = (await gitText(dir2, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir2, 'src/cli.mjs'), '#!/usr/bin/env node\nexport const value = 2\n')
+  await chmod(join(dir2, 'src/cli.mjs'), 0o755)
+  await writeFile(join(dir2, 'tests/trivial.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  await commit(dir2, 'fix(core): T-001 trivial test + shebang source as arg')
+  const res2 = await verifyTests({ root: dir2, startSha: start2, testCmd: 'bash tests/run.sh . src/cli.mjs', timeoutSec: 120, redGreen: true })
+  assert.equal(res2.verdict, 'FAIL_NOT_RED', JSON.stringify(res2))
+  await rm(dir2, { recursive: true, force: true })
+}
+
+/** 验收流：标了「验收方式：红转绿」时天然会过的测试被拒，换成真回归测试后进待验证。 */
+async function testRedGreenAcceptFlow() {
+  const dir = await makeRedGreenProject()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '红转绿验收', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh', note: '验收方式：红转绿' }])
+  await store.saveBacklog(data.backlog)
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  assert.match(claim.prompt, /红转绿/)
+  let cur = await store.readCurrent()
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  const sha = await commit(dir, 'feat(core): T-001 fix with trivial test')
+  const report = reportBlock({
+    NONCE: cur.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: cur.start_sha, COMMITS: sha,
+    CHANGES: 'src/value.js tests/regression.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+    TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+    TEST_CHANGES: '仅新增 1 个用例', GATE: '自查，无高风险',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh',
+    DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '先红后绿：天然会过的测试。',
+  })
+  const rejected = await acceptReport({ store, reportText: report, rollback: false, config })
+  assert.equal(rejected.test.verdict, 'FAIL_NOT_RED', JSON.stringify(rejected.test))
+  assert.equal(rejected.status, '待开始')
+  let after = await store.load()
+  assert.match(after.backlog.tasks[0].note, /先红后绿验收不通过/)
+  // 换成真回归测试后同一任务重交 → 待验证（新基线已含上次的 fix：这次再改一版实现，测试要在新基线上红）
+  const t = after.backlog.tasks[0]
+  await claimTask({ store, backlog: after.backlog, task: t, mode: 'manual', dirtyPaths: [] })
+  cur = await store.readCurrent()
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 3\n')
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 3)\n")
+  const sha2 = await commit(dir, 'test(core): T-001 real regression test')
+  const report2 = reportBlock({
+    NONCE: cur.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: cur.start_sha, COMMITS: sha2,
+    CHANGES: 'src/value.js tests/regression.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+    TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+    TEST_CHANGES: '仅新增 1 个用例', GATE: '自查，无高风险',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh',
+    DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '先红后绿：真回归测试。',
+  })
+  const accepted = await acceptReport({ store, reportText: report2, rollback: false, config })
+  assert.equal(accepted.status, '待验证', JSON.stringify(accepted.test))
+  after = await store.load()
+  assert.match(after.backlog.tasks[0].note, /先红后绿已核对/)
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** 标记必须冻结：worker 派发后删掉「验收方式：红转绿」，门禁仍然生效。 */
+async function testRedGreenDefinitionFrozen() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await commit(dir, 'chore: init')
+  let data = await store.load()
+  addTasks(data.backlog, [{ title: '红转绿冻结', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh', note: '验收方式：红转绿' }])
+  await store.saveBacklog(data.backlog)
+  // v2 旧记录（没有 redGreen 字段）升级后不误报篡改
+  const v2def = { title: '红转绿冻结', acceptance: 'bash tests/run.sh', priority: 'P1', autoAccept: false, externalVerification: '' }
+  assert.equal(definitionDrift({ task: 'T-001', nonce: 'legacy2', def_v: 2, definition: v2def, definition_hash: definitionHashV2(v2def) }, data.backlog.tasks[0], { root: dir }), null, 'v2 记录升级后不应误报')
+  // 标记参与指纹：删掉它就会被发现
+  assert.notEqual(definitionHash({ ...v2def, redGreen: true }), definitionHash({ ...v2def, redGreen: false }))
+  // 标记写在换行 / 句号后也要认（reviewer 复现 8：不能因为换行就静默关掉门禁）
+  assert.equal(redGreenMode('验收：bash tests/run.sh\n验收方式：红转绿'), true)
+  assert.equal(redGreenMode('验收：x。验收方式：红转绿'), true)
+  assert.equal(redGreenMode('验收：x；补充：验收方式：红转绿'), false)
+  let claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  assert.equal(claim.current.def_v, 3)
+  assert.equal(claim.current.definition.redGreen, true)
+  const cur = await store.readCurrent()
+  let b = (await store.load()).backlog
+  b.tasks[0].note = b.tasks[0].note.replace(/；?验收方式：红转绿/, '')
+  await store.saveBacklog(b)
+  data = await store.load()
+  const drift = definitionDrift(cur, data.backlog.tasks[0], { root: dir })
+  assert.ok(drift?.changed.some(c => c.key === 'redGreen'), JSON.stringify(drift))
+  // 门禁用冻结值：note 里已经没有标记，仍然算开着
+  assert.equal(frozenRedGreen(cur, data.backlog.tasks[0].note, { root: dir }), true)
+  // 恢复定义后标记回到 backlog
+  restoreDefinition(data.backlog.tasks[0], drift.frozen)
+  assert.match(data.backlog.tasks[0].note, /验收方式：红转绿/)
+
+  // 第 4 轮第 5 条：进程重启（内存冻结值丢失）后，把 current.json 降级成自洽的 v2 记录 + 删掉备注标记。
+  // 可信锚点是调度员派发时记下、验收时传回的 definition_hash（不经 worker）；run.log 不再当锚点。
+  _clearFrozenDefinitions()
+  const dispatchedHash = cur.definition_hash
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  const sha = await commit(dir, 'test(core): T-001 v2 downgrade attempt')
+  const curNow = await store.readCurrent()
+  const fakeV2 = { title: curNow.title, acceptance: 'bash tests/run.sh', priority: 'P1', autoAccept: false, externalVerification: '' }
+  await store.writeCurrent({ ...curNow, def_v: 2, definition: fakeV2, definition_hash: definitionHashV2(fakeV2) })
+  const b2 = (await store.load()).backlog
+  b2.tasks[0].note = b2.tasks[0].note.replace(/；?验收方式：红转绿/, '')
+  await store.saveBacklog(b2)
+  const downgraded = await acceptReport({
+    store,
+    config,
+    expectedHash: dispatchedHash,
+    reportText: reportBlock({
+      NONCE: curNow.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: curNow.start_sha, COMMITS: sha,
+      CHANGES: 'tests/regression.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+      TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+      TEST_CHANGES: '仅新增 1 个用例', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: 'v2 降级尝试。',
+    }),
+  })
+  assert.notEqual(downgraded.action, 'auto_accept', JSON.stringify(downgraded))
+  assert.ok(downgraded.drift?.tampered, JSON.stringify(downgraded.drift))
+  assert.match(downgraded.drift.reason, /指纹|降级/)
+  await store.clearCurrent()
+  await rm(dir, { recursive: true, force: true })
+}
+
+/**
+ * T-029：重启后把 current.json 降级成 v1 形状（删 def_v / definition / definition_hash）并删掉备注里的
+ * 「验收方式：红转绿」。不能因为「没有指纹 = 旧版记录」就返回 null —— 否则删几个 JSON 字段就能把先红后绿
+ * 门禁静默关掉。派发日志里同一 nonce 的 CLAIM 行留着派发时的指纹，据此判篡改并挂起，不自动验收。
+ */
+async function testRedGreenLegacyDowngrade() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await commit(dir, 'chore: init')
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  let data = await store.load()
+  addTasks(data.backlog, [{ title: '红转绿降级', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh', note: '验收方式：红转绿' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'auto', dirtyPaths: [] })
+  assert.equal(claim.current.definition.redGreen, true)
+  assert.match(claim.current.definition_hash, /^[0-9a-f]{16}$/)
+  const dispatchedHash = claim.current.definition_hash
+
+  // 模拟插件重启：进程内存里的冻结副本没了，只剩 worker 能改的文件。
+  _clearFrozenDefinitions()
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  const sha = await commit(dir, 'test(core): T-001 trivial test')
+  const cur = await store.readCurrent()
+  const legacy = { ...cur }
+  delete legacy.def_v
+  delete legacy.definition
+  delete legacy.definition_hash
+  await store.writeCurrent(legacy)
+  const b = (await store.load()).backlog
+  b.tasks[0].note = b.tasks[0].note.replace(/；?验收方式：红转绿/, '')
+  await store.saveBacklog(b)
+  assert.doesNotMatch((await store.load()).backlog.tasks[0].note, /红转绿/, '备注标记已删掉')
+
+  // 派发日志是唯一留下的锚点：它证明这次派发写过指纹。
+  assert.equal(await claimRecordedDefinitionHash(store, legacy), dispatchedHash)
+  assert.equal(await claimRecordedDefinitionHash(store, { ...legacy, nonce: 'deadbeef' }), dispatchedHash, '连 nonce 一起改也绕不过去')
+  assert.equal(await claimRecordedDefinitionHash(store, { task: 'T-009', nonce: 'oldver1' }), '', '真·旧版记录没有派发日志锚点')
+  assert.equal(definitionDrift({ task: 'T-009', nonce: 'oldver1' }, { title: 'x', note: '验收：y' }, { root: dir, recordedHash: '' }), null, '真·旧版记录仍按兼容口径不做比对')
+  assert.ok(definitionDrift(legacy, b.tasks[0], { root: dir, recordedHash: dispatchedHash })?.tampered)
+
+  // 调度员忘了传 definition_hash、tool 层也因缺 current.definition_hash 没拦住 → 必须仍判篡改、不自动验收。
+  const report = reportBlock({
+    NONCE: cur.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: cur.start_sha, COMMITS: sha,
+    CHANGES: 'tests/regression.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+    TEST_RESULT: '基线 1 passed, 0 failed → 交付后 1 passed, 0 failed；既有失败：—',
+    TEST_CHANGES: '仅新增 1 个用例', GATE: '自查，无高风险',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh',
+    DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '降级 current 后重交。',
+  })
+  const res = await acceptReport({ store, config, reportText: report })
+  assert.notEqual(res.action, 'auto_accept', JSON.stringify(res))
+  assert.equal(res.status, '待验证', JSON.stringify(res.status))
+  assert.ok(res.drift?.tampered, JSON.stringify(res.drift))
+  assert.match(res.drift.reason, /降级|派发记录/)
+  data = await store.load()
+  assert.ok(data.backlog.decisions.some(d => d.task === 'T-001' && /任务定义在派发后被改动/.test(d.question)), JSON.stringify(data.backlog.decisions))
+  assert.match(data.backlog.tasks[0].note, /⚠ 任务定义派发后被改动/)
+  assert.match(await readFile(store.runLogPath, 'utf8'), /T-001 \| DEFINITION_DRIFT \|/)
+  await store.clearCurrent()
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** 真实 runner（pytest）端到端：失败 id 形如 tests/test_x.py::test_y，能精确归属；同文件旧失败不能背书。 */
+async function testRedGreenPytest() {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-ts-rg-py-'))
+  await mkdir(join(dir, 'src'), { recursive: true })
+  await mkdir(join(dir, 'tests'), { recursive: true })
+  await writeFile(join(dir, 'src/value.py'), 'VALUE = 1\n')
+  await writeFile(join(dir, 'tests/test_value.py'), 'from src.value import VALUE\n\ndef test_value():\n    assert VALUE == 1\n')
+  await sh(dir, 'git init -q && git config user.name t && git config user.email t@t')
+  const start = await commit(dir, 'init')
+  // 真回归测试：基线上 FAILED tests/test_value.py::test_value
+  await writeFile(join(dir, 'src/value.py'), 'VALUE = 2\n')
+  await writeFile(join(dir, 'tests/test_value.py'), 'from src.value import VALUE\n\ndef test_value():\n    assert VALUE == 2  # 修复后的取值\n')
+  await writeFile(join(dir, 'pytest.ini'), '[pytest]\naddopts = -q\npython_files = test_*.py\n')
+  await commit(dir, 'fix value + pytest config')
+  const good = await verifyTests({ root: dir, startSha: start, testCmd: 'python3 -m pytest tests -q', timeoutSec: 120, redGreen: true })
+  assert.equal(good.verdict, 'PASS', JSON.stringify(good))
+  assert.ok(good.redgreen.attributed.includes('tests/test_value.py::test_value'), JSON.stringify(good.redgreen))
+
+  // 同文件里有原本就失败的旧用例时，追加一个天然会过的新用例不能算红。
+  const dir2 = await mkdtemp(join(tmpdir(), 'dsh-ts-rg-py2-'))
+  await mkdir(join(dir2, 'src'), { recursive: true })
+  await mkdir(join(dir2, 'tests'), { recursive: true })
+  await writeFile(join(dir2, 'src/value.py'), 'VALUE = 1\n')
+  await writeFile(join(dir2, 'tests/test_old.py'), 'def test_old():\n    assert False, "OLD_BREAKAGE"\n')
+  await writeFile(join(dir2, 'tests/test_value.py'), 'from src.value import VALUE\n\ndef test_value():\n    assert VALUE == 1\n')
+  await sh(dir2, 'git init -q && git config user.name t && git config user.email t@t')
+  const start2 = await commit(dir2, 'init with old failure')
+  // 只在「已有旧失败」的那个文件末尾追加天然会过的用例：没有测试断言这次修复，也没有改实现。
+
+  await writeFile(join(dir2, 'tests/test_old.py'), 'def test_old():\n    assert False, "OLD_BREAKAGE"\n\ndef test_trivial():\n    assert True\n')
+  await commit(dir2, 'fix + trivial test')
+  const pre = await verifyTests({ root: dir2, startSha: start2, testCmd: 'python3 -m pytest tests -q', timeoutSec: 120, redGreen: true })
+  assert.equal(pre.verdict, 'FAIL_NOT_RED', JSON.stringify(pre))
+  assert.match(pre.reason, /没有一条(来自|归属到)新增测试/)
+  // 另一个文件里加真能抓住修复的用例（实现改成 2，测试断言 2；基线是 1）→ 既有失败之外有归属，才算过。
+  // 同尺寸覆盖 + 同一秒内会命中 Python 的 pyc mtime+size 缓存，这里让实现文件大小也变一下。
+  await writeFile(join(dir2, 'src/value.py'), 'VALUE = 2  # 修复后\n')
+  await writeFile(join(dir2, 'tests/test_value.py'), 'from src.value import VALUE\n\ndef test_value():\n    assert VALUE == 2  # 回归：修复后应为 2\n')
+  await commit(dir2, 'real regression test')
+  const preGood = await verifyTests({ root: dir2, startSha: start2, testCmd: 'python3 -m pytest tests -q', timeoutSec: 120, redGreen: true })
+  assert.equal(preGood.verdict, 'PASS_PREEXISTING', JSON.stringify(preGood))
+  assert.ok(preGood.redgreen.attributed.includes('tests/test_value.py::test_value'), JSON.stringify(preGood.redgreen))
+  await rm(dir, { recursive: true, force: true })
+  await rm(dir2, { recursive: true, force: true })
+}
+
+/** 文件快照模式同样适用：新增测试盖到开工快照上重跑。 */
+async function testRedGreenFileMode() {
+  const dir = await makeRedGreenProject({ git: false })
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '非 git 红转绿', priority: 'P2', module: 'plain', acceptance: 'bash tests/run.sh', note: '验收方式：红转绿' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  assert.equal(claim.mode, 'file')
+  const cur = await store.readCurrent()
+  const opts = {
+    root: dir, testCmd: 'bash tests/run.sh .', timeoutSec: 60, mode: 'file',
+    snapshot: cur.snapshot, stateRel: store.rel(store.dir), ignore: store.config.snapshotIgnore,
+  }
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  const bad = await verifyTests({ ...opts, startSha: cur.start_sha, redGreen: true })
+  assert.equal(bad.verdict, 'FAIL_NOT_RED', JSON.stringify(bad))
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  const good = await verifyTests({ ...opts, startSha: cur.start_sha, redGreen: true })
+  assert.equal(good.verdict, 'PASS', JSON.stringify(good))
+  assert.equal(good.redgreen.ok, true)
   await rm(dir, { recursive: true, force: true })
 }
 
@@ -402,6 +1414,77 @@ async function testHaltResumeRequeue() {
   const after = await store.load()
   assert.equal(after.backlog.tasks[0].status, '待开始')
   assert.match(after.backlog.tasks[0].note, /叫停断点/)
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** T-022：默认只提醒 —— 有脏文件时 tick 返回文本带提醒，但仍照常派发（脏文件进开工基线）。 */
+async function testDispatchDirtyTreeWarn() {
+  const dir = await makeRepo()
+  await writeFile(join(dir, '.gitignore'), '.dsh/tasks/\n')
+  await commit(dir, 'ignore task state')
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '脏文件提醒', priority: 'P2', module: '调度', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  await writeFile(join(dir, 'wip.txt'), 'local wip\n')
+  // 已跟踪文件的改动排在第一条（` M README.md`）：顺带回归 dirtyPaths 不能吃掉状态码前的空格。
+  await writeFile(join(dir, 'README.md'), 'local edit\n')
+  const config = { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  await startLoop({ store, config, max: 5, hours: 8 })
+  const tick = await loopTick({ store, config })
+  assert.equal(tick.action, 'dispatch', JSON.stringify(tick))
+  assert.match(tick.text, /未提交改动/)
+  assert.match(tick.text, /README\.md/)
+  assert.match(tick.text, /wip\.txt/)
+  assert.match(tick.text, /requireCleanTree=true/)
+  assert.deepEqual(tick.current.dirty, ['README.md', 'wip.txt'])
+  assert.match(tick.worker_prompt, /开工时的脏文件[\s\S]*wip\.txt/)
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** T-022：requireCleanTree=true 时有脏文件就不派发，把待派发任务挂「待决策」；清理 + 答复后恢复。 */
+async function testDispatchDirtyTreeRequireClean() {
+  const dir = await makeRepo()
+  await writeFile(join(dir, '.gitignore'), '.dsh/tasks/\n')
+  await commit(dir, 'ignore task state')
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [
+    { title: '脏文件拦截 A', priority: 'P2', module: '调度', acceptance: 'bash tests/run.sh' },
+    { title: '脏文件拦截 B', priority: 'P2', module: '调度', acceptance: 'bash tests/run.sh' },
+  ])
+  await store.saveBacklog(data.backlog)
+  await writeFile(join(dir, 'wip.txt'), 'local wip\n')
+  const config = { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3, maxDerivedPerParent: 3, maxDerivedDepth: 2, requireCleanTree: true }
+  await startLoop({ store, config, max: 5, hours: 8 })
+  const tick = await loopTick({ store, config })
+  assert.equal(tick.action, 'decision', JSON.stringify(tick))
+  assert.equal(await store.readCurrent(), null)
+  assert.match(tick.text, /未派发/)
+  assert.match(tick.text, /待决策/)
+  assert.match(tick.text, /wip\.txt/)
+  let after = await store.load()
+  assert.equal(after.backlog.decisions.length, 1)
+  assert.match(after.backlog.decisions[0].question, /未提交改动/)
+  assert.match(after.backlog.decisions[0].options, /A（推荐）/)
+  assert.equal(after.backlog.tasks.find(t => t.id === 'T-001').status, '待决策')
+  // 同一状况下再 tick：不派发，也不给下一个任务重复挂一条
+  const again = await loopTick({ store, config })
+  assert.equal(again.action, 'decision', JSON.stringify(again))
+  assert.match(again.text, /还没答复/)
+  after = await store.load()
+  assert.equal(after.backlog.decisions.length, 1)
+  assert.equal(after.backlog.tasks.find(t => t.id === 'T-002').status, '待开始')
+  // 清理工作区 + 答复后恢复派发
+  await rm(join(dir, 'wip.txt'))
+  const routed = await routeDecision(store, after.backlog, 'T-001', 'A（推荐）清理后继续')
+  assert.equal(routed.action, 'answer')
+  const tick2 = await loopTick({ store, config })
+  assert.equal(tick2.action, 'dispatch', JSON.stringify(tick2))
+  assert.equal(tick2.task.id, 'T-001')
+  assert.doesNotMatch(tick2.text, /未提交改动/)
   await rm(dir, { recursive: true, force: true })
 }
 
@@ -929,6 +2012,73 @@ async function testWatchdogStates() {
   await rm(dir, { recursive: true, force: true })
 }
 
+// 看门狗 nudge → 建议停止 的宽限可配置：watchdogNudgeGraceMin（默认 40，替代写死的 40 分钟）。
+async function testWatchdogNudgeGrace() {
+  // 阈值与配置归一化：默认 40，非正数 / 非数字回落默认。
+  assert.equal(watchdogThresholds({}).nudgeGraceMin, 40)
+  assert.equal(watchdogThresholds({ watchdogNudgeGraceMin: 10 }).nudgeGraceMin, 10)
+  assert.equal(watchdogThresholds({ watchdogNudgeGraceMin: 0 }).nudgeGraceMin, 40)
+  assert.equal(watchdogThresholds({ watchdogNudgeGraceMin: 'abc' }).nudgeGraceMin, 40)
+  assert.equal(normalizeConfig({}).watchdogNudgeGraceMin, 40)
+  assert.equal(normalizeConfig({ watchdogNudgeGraceMin: 10 }).watchdogNudgeGraceMin, 10)
+  assert.equal(normalizeConfig({ watchdogNudgeGraceMin: 0 }).watchdogNudgeGraceMin, 40)
+
+  const base = {
+    task: 'T-001', title: '宽限任务', phase: 'running', nonce: '12345678', worker: 'worker-T-001',
+    verdict: 'IDLE', stuckMin: 0, outMin: 40, treeMin: 5,
+  }
+  // 未配置：idle 30 + 宽限 40 = 70 分钟才升级；40 分钟仍只建议 nudge。
+  const def = watchdogAdvisory(base, watchdogThresholds({}))
+  assert.equal(def.graceMin, 40)
+  assert.equal(def.suggestion, '建议 nudge')
+  assert.doesNotMatch(def.text, /已超出阈值/)
+  // 配置 10：30 + 10 = 40 分钟即建议停止；39 分钟还只 nudge。
+  const fast = watchdogThresholds({ watchdogNudgeGraceMin: 10 })
+  const at39 = watchdogAdvisory({ ...base, outMin: 39 }, fast)
+  assert.equal(at39.suggestion, '建议 nudge')
+  assert.doesNotMatch(at39.text, /已超出阈值/)
+  assert.match(at39.text, /下一轮给「建议停止」/)
+  const at40 = watchdogAdvisory({ ...base, outMin: 40 }, fast)
+  assert.equal(at40.graceMin, 10)
+  assert.equal(at40.suggestion, '建议停止')
+  assert.match(at40.text, /已超出阈值 10 分钟/)
+  assert.match(at40.text, /建议停止/)
+  // 宽限叠加在 idleMin 上：阈值 20 + 宽限 10 → 30 分钟升级。
+  const low = watchdogAdvisory({ ...base, outMin: 30 }, watchdogThresholds({ watchdogIdleMin: 20, watchdogNudgeGraceMin: 10 }))
+  assert.equal(low.suggestion, '建议停止')
+  assert.match(low.text, /已超出阈值 10 分钟/)
+
+  // 集成：inspectWatchdog 从 config 读到宽限。同一条「45 分钟无输出」的 IDLE，
+  // 配置 10 时建议停止，缺省 40 时只建议 nudge。
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks', watchdogIdleMin: 30, watchdogNudgeGraceMin: 10 })
+  await store.init()
+  await commit(dir, 'chore: task state ignore')
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '宽限看门狗任务', priority: 'P2', module: 'core', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const config = { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3, watchdogIdleMin: 30, watchdogSpinMin: 60 }
+  await startLoop({ store, config, max: 5, hours: 8 })
+  await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'auto', dirtyPaths: [] })
+  const now = Date.now()
+  const stale = new Date(now - 45 * 60000)
+  await store.writeCurrent({ ...(await store.readCurrent()), started: now - 120 * 60000 })
+  const rawLog = await readFile(store.runLogPath, 'utf8')
+  await writeFile(store.runLogPath, rawLog.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z/gm, stale.toISOString()))
+  const fastWd = await inspectWatchdog({ store, config: { ...config, watchdogNudgeGraceMin: 10 }, nowMs: now })
+  assert.equal(fastWd.verdict, 'IDLE', JSON.stringify(fastWd))
+  assert.equal(fastWd.outMin, 45)
+  assert.equal(fastWd.nudgeGraceMin, 10)
+  assert.equal(fastWd.advisory.suggestion, '建议停止')
+  assert.match(fastWd.advisory.text, /已超出阈值 10 分钟/)
+  const defWd = await inspectWatchdog({ store, config, nowMs: now })
+  assert.equal(defWd.verdict, 'IDLE')
+  assert.equal(defWd.nudgeGraceMin, 40)
+  assert.equal(defWd.advisory.suggestion, '建议 nudge')
+  assert.doesNotMatch(defWd.advisory.text, /已超出阈值/)
+  await rm(dir, { recursive: true, force: true })
+}
+
 async function testRunLogEvents() {
   const dir = await makeRepo()
   const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
@@ -995,6 +2145,93 @@ async function testRunLogEvents() {
   await rm(dir, { recursive: true, force: true })
 }
 
+
+/** T-028：派发时把定义指纹写进返回与 run.log；task_accept 不传参也能按派发时指纹验收。 */
+async function testDispatchDefinitionHash() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await commit(dir, 'chore: task state ignore')
+  const config = { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3, testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  await startLoop({ store, config, max: 5, hours: 8 })
+  let data = await store.load()
+  addTasks(data.backlog, [
+    { title: '指纹派发', priority: 'P1', module: '调度', acceptance: 'bash tests/run.sh' },
+    { title: '指纹防伪', priority: 'P1', module: '调度', acceptance: 'bash tests/run.sh' },
+    { title: '重启兜底', priority: 'P1', module: '调度', acceptance: 'bash tests/run.sh' },
+    { title: '单步认领', priority: 'P1', module: '调度', acceptance: 'bash tests/run.sh' },
+  ])
+  await store.saveBacklog(data.backlog)
+  const tools = createTools({ workingDirectory: { ensure: async () => dir } }, config)
+  const accept = tools.find(t => t.name === 'task_accept')
+  const decisionReport = (id, claim) => reportBlock({
+    NONCE: claim.nonce, RESULT: 'NEEDS_DECISION', TASK: id, START_SHA: claim.start_sha,
+    COMMITS: '—', TEST_CMD: '—', TEST_RESULT: '—', TEST_CHANGES: '—', GATE: '—',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—',
+    DECISION: '选 A 还是 B / A（推荐）A / B B', BLOCKER: '—', DERIVED: '—', BRIEF: '需要拍板。',
+  })
+
+  // 1) tick 派发：返回与 run.log 都带派发时的定义指纹，worker prompt 不带
+  const tick = await loopTick({ store, config })
+  assert.equal(tick.action, 'dispatch')
+  let cur = await store.readCurrent()
+  assert.match(cur.definition_hash, /^[0-9a-f]{16}$/)
+  assert.equal(tick.definition_hash, cur.definition_hash)
+  assert.equal(tick.current.definition_hash, cur.definition_hash)
+  assert.ok(tick.text.includes(cur.definition_hash), tick.text)
+  assert.ok(!tick.worker_prompt.includes(cur.definition_hash), 'prompt 不把指纹暴露给 worker')
+  let log = await readFile(store.runLogPath, 'utf8')
+  assert.match(log, new RegExp(`T-001 \\| DISPATCH \\| auto/git \\| worker=worker-T-001 \\| nonce=${cur.nonce} \\| start=[0-9a-f]+ \\| def=${cur.definition_hash}`))
+
+  // 2) 不传 definition_hash：按进程内派发时冻结的副本验收（不再白拒一次）
+  let res = await accept.execute({ report: decisionReport('T-001', cur) }, {})
+  assert.notEqual(res.data.code, 'DEFINITION_HASH_REQUIRED', res.text)
+  assert.equal(res.data.definition_hash_source, 'memory')
+  assert.equal(res.data.status, '待决策')
+
+  // 3) 指纹照样防伪：改窄验收标准 + 伪造 current.json，不传参也拦住
+  const tick2 = await loopTick({ store, config })
+  assert.equal(tick2.action, 'dispatch', JSON.stringify(tick2))
+  assert.equal(tick2.task.id, 'T-002')
+  cur = await store.readCurrent()
+  const b = (await store.load()).backlog
+  b.tasks.find(t => t.id === 'T-002').note = '验收：能跑就行'
+  await store.saveBacklog(b)
+  const forged = taskDefinition(b.tasks.find(t => t.id === 'T-002'))
+  await store.writeCurrent({ ...cur, definition: forged, definition_hash: definitionHash(forged) })
+  res = await accept.execute({ report: decisionReport('T-002', cur) }, {})
+  assert.equal(res.data.definition_hash_source, 'memory')
+  assert.equal(res.data.status, '待决策')
+  data = await store.load()
+  const t2 = data.backlog.decisions.find(d => d.task === 'T-002' && /任务定义在派发后被改动/.test(d.question))
+  assert.ok(t2, JSON.stringify(data.backlog.decisions))
+  assert.match(t2.options, /无法自动恢复/, '指纹记录本身被改过时不自动恢复，等人核对')
+  assert.match(data.backlog.tasks.find(t => t.id === 'T-002').note, /验收：能跑就行/, '不静默改回，保留现场')
+  assert.match(await readFile(store.runLogPath, 'utf8'), /T-002 \| DEFINITION_DRIFT \|/)
+
+  // 4) 插件进程重启（内存副本丢失）后不传参拒绝验收；显式传回指纹可继续
+  const tick3 = await loopTick({ store, config })
+  assert.equal(tick3.action, 'dispatch', JSON.stringify(tick3))
+  assert.equal(tick3.task.id, 'T-003')
+  cur = await store.readCurrent()
+  _clearFrozenDefinitions()
+  res = await accept.execute({ report: decisionReport('T-003', cur) }, {})
+  assert.equal(res.data.code, 'DEFINITION_HASH_REQUIRED')
+  assert.match(res.text, /重新派发/)
+  assert.equal((await store.readCurrent()).phase, 'running', '拒绝验收不改任务状态')
+  res = await accept.execute({ report: decisionReport('T-003', cur), definition_hash: tick3.definition_hash }, {})
+  assert.equal(res.data.definition_hash_source, 'dispatcher')
+  assert.equal(res.data.status, '待决策')
+
+  // 5) task_pick 单步派发也返回定义指纹并写进 run.log
+  const pick = tools.find(t => t.name === 'task_pick')
+  const picked = await pick.execute({ task_id: 'T-004' }, {})
+  assert.match(picked.data.definition_hash, /^[0-9a-f]{16}$/)
+  log = await readFile(store.runLogPath, 'utf8')
+  assert.match(log, new RegExp(`T-004 \\| DISPATCH \\| pick/git \\| worker=worker-T-004 \\| nonce=[0-9a-f]{8} \\| def=${picked.data.definition_hash}`))
+  _clearFrozenDefinitions()
+  await rm(dir, { recursive: true, force: true })
+}
 
 async function testDecisionRouting() {
   // JS 的 \b 接不上中文：「通过」必须按通过处理，不能被当成打回。
@@ -1598,12 +2835,33 @@ async function testExternalEdgeCases() {
 async function main() {  const tests = [
     ['backlog store + add + parse', testBacklogStore],
     ['verify tests + weakening audit', testVerifyAndWeakening],
+    ['先红后绿：天然会过的测试判 FAIL_NOT_RED，真回归测试 PASS', testRedGreenAcceptance],
+    ['先红后绿：导入 / 收集 / 退化命令一律不放行，临时工作区清理', testRedGreenUncertain],
+    ['先红后绿：验收流里拒掉天然会过的测试，换真测试后进待验证', testRedGreenAcceptFlow],
+    ['先红后绿：标记冻结进定义指纹，删掉标记门禁仍生效', testRedGreenDefinitionFrozen],
+    ['先红后绿：重启后 current 降级成 v1 形状并删标记，仍判篡改不自动验收', testRedGreenLegacyDowngrade],
+    ['先红后绿：pytest 失败 id 精确归属，同文件旧失败不背书', testRedGreenPytest],
+    ['先红后绿：真回归不被误判（cd 子目录 / vitest / node --test / ENOENT / 空格路径 / 自定义 runner）', testRedGreenFalseRed],
+    ['先红后绿：两遍重跑相互隔离，状态文件不垫红', testRedGreenStateLeak],
+    ['先红后绿：格式对不上转待决策，不指控 worker', testRedGreenAmbiguous],
+    ['先红后绿：失败 id 解析边界（空格路径 / 用例名含 - / setup ERROR）', testParseFailureEdges],
+    ['先红后绿：文件级失败不算归因，既有文件级失败不拖成待决策', testRedGreenFileLevel],
+    ['先红后绿：无法归因不跳门禁、计自动失败且只给一次机会', testRedGreenAmbiguousFlow],
+    ['先红后绿：歧义计无进展，第二次按 FAIL_NOT_RED 转阻塞（与文档一致）', testRedGreenAmbiguousNoProgress],
+    ['改弱审计：未说明的改动记验收失败，与歧义合成一条（不挂两张单）', testWeakeningUnexplainedSingleFailure],
+    ['先红后绿：TEST_CMD 只 overlay 入口脚本，不 overlay 参数里的源码', testRedGreenEntryOnlyOverlay],
+    ['先红后绿：参数位带 shebang 的源码也不 overlay（真回归判 PASS，天然会过判 FAIL_NOT_RED）', testRedGreenShebangArgNotOverlay],
+    ['先红后绿：文件快照模式同样核对', testRedGreenFileMode],
     ['loop start / inbox merge / decision report', testDecisionAndInbox],
     ['claim + accept happy path + nonce gate', testClaimAcceptHappy],
+    ['审计证据：开工提交 / 定义指纹 / 测试结论 / 输出尾部进 run.log 与归档记录', testAuditEvidence],
+    ['审计证据：文件快照模式的开工提交记为快照模式', testAuditEvidenceFileMode],
     ['file mode: claim + accept happy path', testFileModeHappy],
     ['file mode: FAIL_NEW baseline', testFileModeFailNew],
     ['file mode: weakening + rollback', testFileModeWeakeningAndRollback],
     ['halt / resume / requeue', testHaltResumeRequeue],
+    ['派发前脏文件：tick 返回提醒（默认照常派发）', testDispatchDirtyTreeWarn],
+    ['派发前脏文件：requireCleanTree 挂待决策不派发，清理后恢复', testDispatchDirtyTreeRequireClean],
     ['待验证超时配置：缺省 7 / 0 关闭 / 旧 backlog 兼容', testVerifyTimeoutConfig],
     ['待验证：到期前提示 + 超时默认通过 + 不可达转待决策', testVerifyTimeoutPass],
     ['待验证：老报告待补 + 别默认通过 hold', testManualVerifyHold],
@@ -1613,7 +2871,9 @@ async function main() {  const tests = [
     ['打回已归档任务：重开', testRejectReopenArchived],
     ['通知：默认静默 / 开关 / 命令注入 / 去重 / 超时 / 主流程接线', testNotifyPolicy],
     ['看门狗：IDLE / SPIN / OK 三态 + WATCHDOG 行 + 状态建议', testWatchdogStates],
+    ['看门狗：nudge→建议停止 宽限 watchdogNudgeGraceMin 可配置（默认 40）', testWatchdogNudgeGrace],
     ['run.log 事件：DISPATCH / WATCHDOG / DECIDED / REJECTED / ROLLBACK', testRunLogEvents],
+    ['定义指纹：派发返回 / run.log 带 definition_hash，验收不传参按派发时指纹兜底', testDispatchDefinitionHash],
     ['答复路由：中文「通过」归档 / 过期通过跳过 / 进行中不被打回 / 归档重开', testDecisionRouting],
     ['高风险：依赖段 / lock 文件变化才算，只改 script 不算', testRiskyDependencies],
     ['测试改动标记：只新增不打标；改弱有说明只打标不挂待决策', testWeakeningMarkers],

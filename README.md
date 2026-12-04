@@ -165,6 +165,11 @@ Stopping: `task_loop action=stop reason="..."`. Interrupting mid-flight: `interr
 `task_loop action=halt` (keeps commits, no rollback). Continue with `action=resume`
 (re-dispatch the same task from its checkpoint) or `action=requeue` to put it back.
 
+Before dispatching, `tick` checks the git tree and reminds you about uncommitted changes: they exist
+before the worker starts, so they easily get counted as the worker's changes or skew the test baseline.
+Set `requireCleanTree: true` to hang the picked task as “needs decision” instead of dispatching until the
+tree is clean (clean up, answer the decision, then tick again).
+
 ## State and layout
 
 ```text
@@ -205,7 +210,7 @@ At most one task is "in progress" at a time; P0 can interrupt (the old task reco
 | `task_add` | Add 1..N tasks; auto dedupe/ID/deps/acceptance | `items[]`, `source` |
 | `task_status` | Global view and next-step suggestions | — |
 | `task_list` | Filter by status/priority/keyword | `status`, `priority`, `query` |
-| `task_show` | Full brief for one task | `task_id` |
+| `task_show` | Full brief for one task; `timeline=true` adds events, test evidence + output tail, archive record | `task_id`, `timeline` |
 | `task_pick` | Claim a task; auto mode returns a worker_prompt | `mode`(auto/manual), `task_id`, `interrupt` |
 | `task_accept` | Machine-accept a worker report | `report`, `rollback` |
 | `task_confirm` | Requester confirms → archive | `task_id`, `conclusion`, `gate` |
@@ -279,7 +284,9 @@ File mode keeps `TEST_CMD`, the weakening audit, the nonce, and the leftover-fil
   `-k/--deselect/--ignore/--lf/--collect-only/--passWithNoTests` are rejected;
   any modified/deleted test file must be covered by the command's path arguments.
 - **Weakening audit**: deleted cases, moved files, skip/xfail, commented assertions, a net decrease in assertions,
-  and test-config ignores all raise warnings; DONE with warnings → needs decision.
+  and test-config ignores all raise warnings; when the report's `TEST_CHANGES` explains each affected file, they only raise
+  the "⚠ tests changed" hold marker, otherwise the delivery fails and goes back to todo (folding into the same failure as an
+  ambiguous red-green verdict instead of opening a second decision).
 - **High-risk paths**: auth, payments, migrations, deployment, CI, dependency manifests, etc.; when hit, the report must include
   `GATE` and `ASSUMPTIONS`, otherwise it goes to manual review.
 
@@ -296,11 +303,17 @@ Override in `cordis.patch.yml` under `config`:
 | `maxNoprog` | `3` | Consecutive no-progress rounds before auto-stop |
 | `maxDerivedPerParent` | `3` | Derived tasks per parent |
 | `maxDerivedDepth` | `2` | Derived depth limit |
+| `requireCleanTree` | `false` | Pre-dispatch check: `true` hangs the picked task as “needs decision” instead of dispatching when the git tree has uncommitted changes (default only warns in the tick text) |
 | `mode` | `auto` | `auto` / `git` / `file`; force `file` to use snapshots even in a git repo |
 | `snapshotIgnore` | `[]` | Extra relative paths or `*` globs to exclude |
 | `snapshotMaxBytes` | `536870912` | Snapshot size cap (512 MB) |
 | `snapshotMaxFiles` | `20000` | Snapshot file-count cap |
 | `snapshotKeep` | `10` | Number of recent snapshots to keep |
+| `watchdog` | `true` | Stall watchdog master switch |
+| `watchdogIdleMin` | `30` | Minutes without output growth before `IDLE` |
+| `watchdogSpinMin` | `60` | Minutes without commits/file changes before `SPIN` |
+| `watchdogNudgeGraceMin` | `40` | Extra minutes past the threshold before advising "stop" on `IDLE` |
+| `watchdogAutoStopMin` | `0` | Minutes stuck before "should auto-stop" (0 = advise only) |
 
 ## Differences from the Claude version
 
@@ -322,5 +335,5 @@ CI runs the same four steps on every push, pull request, and `v*` tag — see [`
 
 The self-test covers both modes:
 
-- git: init/add/parse, claim, report parsing, DONE acceptance and archiving, FAIL_NEW baseline comparison, test weakening, inbox, decisions, loop start/stop, halt/resume/requeue;
-- non-git: snapshot claim, snapshot diff attribution, DONE acceptance, FAIL_NEW baseline, test weakening, rollback on failure.
+- git: init/add/parse, claim, report parsing, DONE acceptance and archiving (with start-commit / definition-fingerprint / test-verdict / output-tail evidence), FAIL_NEW baseline comparison, test weakening, inbox, decisions, loop start/stop, halt/resume/requeue, pre-dispatch dirty-tree check;
+- non-git: snapshot claim, snapshot diff attribution, DONE acceptance (audit evidence in file mode), FAIL_NEW baseline, test weakening, rollback on failure.
