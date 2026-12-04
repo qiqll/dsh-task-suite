@@ -333,5 +333,5 @@ CI runs the same four steps on every push, pull request, and `v*` tag — see [`
 
 The self-test covers both modes:
 
-- git: init/add/parse, claim, report parsing, DONE acceptance and archiving, FAIL_NEW baseline comparison, test weakening, inbox, decisions, loop start/stop, halt/resume/requeue;
+- git: init/add/parse, claim, report parsing, DONE acceptance and archiving, FAIL_NEW baseline comparison, test weakening, inbox, decisions, loop start/stop, halt/resume/requeue, pre-dispatch dirty-tree check;
 - non-git: snapshot claim, snapshot diff attribution, DONE acceptance, FAIL_NEW baseline, test weakening, rollback on failure.

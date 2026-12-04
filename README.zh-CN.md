@@ -334,5 +334,5 @@ CI 在每次 push、PR 和 `v*` tag 上跑同一套四步，配置见 [`.github/
 
 自测覆盖两种模式：
 
-- git：建池/录入/解析、认领、报告解析、DONE 验收与归档、FAIL_NEW 基线比对、测试改弱、inbox、待决策、循环启停、halt/resume/requeue；
+- git：建池/录入/解析、认领、报告解析、DONE 验收与归档、FAIL_NEW 基线比对、测试改弱、inbox、待决策、循环启停、halt/resume/requeue、派发前脏文件检查；
 - 非 git：快照认领、快照差异归属、DONE 验收、FAIL_NEW 基线、测试改弱、失败回滚。
