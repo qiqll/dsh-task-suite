@@ -37,13 +37,27 @@
 
 | 文件 | 渠道 | 语言 | 长度（正文） | 状态 |
 |---|---|---|---|---|
-| [en-discord-discussions.md](en-discord-discussions.md) | DSH Discord `#showcase` | 英文 | 195 words | 待发 |
-| 同上 §2 | GitHub Discussions（Show and tell） | 英文 | 197 words | 待发 |
-| [zh-v2ex-jike.md](zh-v2ex-jike.md) | V2EX 分享创造 | 中文 | 340 汉字 | 待发 |
-| 同上 §2 | 即刻短帖 | 中文 | 212 汉字 | 待发 |
-| [newsletters.md](newsletters.md) | 阮一峰《科技爱好者周刊》 | 中文 | 104 汉字（介绍段） | 待投 |
-| 同上 §2 | HelloGitHub 月刊 | 中文 | 91 汉字（描述段） | 待投 |
+| [en-discord-discussions.md](en-discord-discussions.md) | DSH Discord `#showcase` | 英文 | 195 words | 待发（需代理） |
+| 同上 §2 | GitHub Discussions（General） | 英文 | 197 words | 已发 [#14670](https://github.com/deepseek-ai/deepseek-harness/discussions/14670) 12-01 |
+| [zh-v2ex-jike.md](zh-v2ex-jike.md) | V2EX 分享创造 | 中文 | 340 汉字 | 待发（需邀请码，暂缓） |
+| 同上 §2 | 即刻短帖 | 中文 | 239 汉字 | 待发（登录失败，暂缓） |
+| [en-longform.md](en-longform.md) | dev.to / Hashnode / Medium | 英文 | 757 words | 已发 [dev.to](https://dev.to/qiqll/the-hard-part-of-coding-with-agents-isnt-the-code-its-trusting-done-2060) 12-03 |
+| [zh-longform.md](zh-longform.md) | 掘金 / 知乎 / 博客园 / SegmentFault 长文 | 中文 | 1110 汉字 | 待发 |
+| [newsletters.md](newsletters.md) | 阮一峰《科技爱好者周刊》 | 中文 | 104 汉字（介绍段） | 已投 [#14204](https://github.com/ruanyf/weekly/issues/14204) 12-03 |
+| 同上 §2 | HelloGitHub 月刊 | 中文 | 91 汉字（描述段） | 已投 [#4688](https://github.com/521xueweihan/HelloGitHub/issues/4688) 12-03 |
 | [submit-markets.md](submit-markets.md) | 四个市场/目录的投稿操作单 | 中文 | — | 待投 |
+
+## 发布记录
+
+| 日期 | 渠道 | 链接 | 首日状态 |
+|---|---|---|---|
+| 12-01 | DSH Discussions | [#14670](https://github.com/deepseek-ai/deepseek-harness/discussions/14670) | 0 回复 · 0 reaction；分类是 **General**，应改 `Show your plugins`；无配图 |
+| 12-03 | dev.to | [dev.to/qiqll](https://dev.to/qiqll/the-hard-part-of-coding-with-agents-isnt-the-code-its-trusting-done-2060) | 757 词 → 3 min read；tags `ai opensource productivity devtools`；发布 2 分钟后收到 1 条评论；reactions 0 |
+| 12-03 | HelloGitHub | [#4688](https://github.com/521xueweihan/HelloGitHub/issues/4688) | open，等编辑部按月刊排期处理 |
+| 12-03 | 阮一峰周刊 | [#14204](https://github.com/ruanyf/weekly/issues/14204) | open，周四投递，等下一期 |
+
+> dev.to 的 canonical 目前指向 dev.to 自身（没设成介绍页），不影响收录，后续不必改。
+> 观察口径：48 小时后看 dev.to 的 reactions/阅读、两个 issue 是否被编辑回复；7 天后看 npm 7 日下载是否脱离 60–90 的基线。
 
 长度口径：英文按单词数；中文按**汉字数**统计，链接、安装命令、英文标识符不计入。发帖平台的字数限制都不在这个量级，不需要为了凑数扩写。文案与清单里的图片路径都相对**仓库根目录**（例如 `docs/screenshots/dashboard-running.png`）。
 
