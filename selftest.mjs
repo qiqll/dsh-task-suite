@@ -398,6 +398,52 @@ async function testRedGreenDefinitionFrozen() {
   await rm(dir, { recursive: true, force: true })
 }
 
+/** 真实 runner（pytest）端到端：失败 id 形如 tests/test_x.py::test_y，能精确归属；同文件旧失败不能背书。 */
+async function testRedGreenPytest() {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-ts-rg-py-'))
+  await mkdir(join(dir, 'src'), { recursive: true })
+  await mkdir(join(dir, 'tests'), { recursive: true })
+  await writeFile(join(dir, 'src/value.py'), 'VALUE = 1\n')
+  await writeFile(join(dir, 'tests/test_value.py'), 'from src.value import VALUE\n\ndef test_value():\n    assert VALUE == 1\n')
+  await sh(dir, 'git init -q && git config user.name t && git config user.email t@t')
+  const start = await commit(dir, 'init')
+  // 真回归测试：基线上 FAILED tests/test_value.py::test_value
+  await writeFile(join(dir, 'src/value.py'), 'VALUE = 2\n')
+  await writeFile(join(dir, 'tests/test_value.py'), 'from src.value import VALUE\n\ndef test_value():\n    assert VALUE == 2  # 修复后的取值\n')
+  await writeFile(join(dir, 'pytest.ini'), '[pytest]\naddopts = -q\npython_files = test_*.py\n')
+  await commit(dir, 'fix value + pytest config')
+  const good = await verifyTests({ root: dir, startSha: start, testCmd: 'python3 -m pytest tests -q', timeoutSec: 120, redGreen: true })
+  assert.equal(good.verdict, 'PASS', JSON.stringify(good))
+  assert.ok(good.redgreen.attributed.includes('tests/test_value.py::test_value'), JSON.stringify(good.redgreen))
+
+  // 同文件里有原本就失败的旧用例时，追加一个天然会过的新用例不能算红。
+  const dir2 = await mkdtemp(join(tmpdir(), 'dsh-ts-rg-py2-'))
+  await mkdir(join(dir2, 'src'), { recursive: true })
+  await mkdir(join(dir2, 'tests'), { recursive: true })
+  await writeFile(join(dir2, 'src/value.py'), 'VALUE = 1\n')
+  await writeFile(join(dir2, 'tests/test_old.py'), 'def test_old():\n    assert False, "OLD_BREAKAGE"\n')
+  await writeFile(join(dir2, 'tests/test_value.py'), 'from src.value import VALUE\n\ndef test_value():\n    assert VALUE == 1\n')
+  await sh(dir2, 'git init -q && git config user.name t && git config user.email t@t')
+  const start2 = await commit(dir2, 'init with old failure')
+  // 只在「已有旧失败」的那个文件末尾追加天然会过的用例：没有测试断言这次修复，也没有改实现。
+
+  await writeFile(join(dir2, 'tests/test_old.py'), 'def test_old():\n    assert False, "OLD_BREAKAGE"\n\ndef test_trivial():\n    assert True\n')
+  await commit(dir2, 'fix + trivial test')
+  const pre = await verifyTests({ root: dir2, startSha: start2, testCmd: 'python3 -m pytest tests -q', timeoutSec: 120, redGreen: true })
+  assert.equal(pre.verdict, 'FAIL_NOT_RED', JSON.stringify(pre))
+  assert.match(pre.reason, /没有一条归属到新增测试/)
+  // 另一个文件里加真能抓住修复的用例（实现改成 2，测试断言 2；基线是 1）→ 既有失败之外有归属，才算过。
+  // 同尺寸覆盖 + 同一秒内会命中 Python 的 pyc mtime+size 缓存，这里让实现文件大小也变一下。
+  await writeFile(join(dir2, 'src/value.py'), 'VALUE = 2  # 修复后\n')
+  await writeFile(join(dir2, 'tests/test_value.py'), 'from src.value import VALUE\n\ndef test_value():\n    assert VALUE == 2  # 回归：修复后应为 2\n')
+  await commit(dir2, 'real regression test')
+  const preGood = await verifyTests({ root: dir2, startSha: start2, testCmd: 'python3 -m pytest tests -q', timeoutSec: 120, redGreen: true })
+  assert.equal(preGood.verdict, 'PASS_PREEXISTING', JSON.stringify(preGood))
+  assert.ok(preGood.redgreen.attributed.includes('tests/test_value.py::test_value'), JSON.stringify(preGood.redgreen))
+  await rm(dir, { recursive: true, force: true })
+  await rm(dir2, { recursive: true, force: true })
+}
+
 /** 文件快照模式同样适用：新增测试盖到开工快照上重跑。 */
 async function testRedGreenFileMode() {
   const dir = await makeRedGreenProject({ git: false })
@@ -1876,6 +1922,7 @@ async function main() {  const tests = [
     ['先红后绿：导入 / 收集 / 退化命令一律不放行，临时工作区清理', testRedGreenUncertain],
     ['先红后绿：验收流里拒掉天然会过的测试，换真测试后进待验证', testRedGreenAcceptFlow],
     ['先红后绿：标记冻结进定义指纹，删掉标记门禁仍生效', testRedGreenDefinitionFrozen],
+    ['先红后绿：pytest 失败 id 精确归属，同文件旧失败不背书', testRedGreenPytest],
     ['先红后绿：文件快照模式同样核对', testRedGreenFileMode],
     ['loop start / inbox merge / decision report', testDecisionAndInbox],
     ['claim + accept happy path + nonce gate', testClaimAcceptHappy],
