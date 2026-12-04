@@ -83,7 +83,7 @@ That is what "letting go" means here: not trusting the model, but trusting four 
 ### Status
 
 - `1.2.1`, MIT
-- The plugin's own development ran on this pipeline: 19 tasks archived, 0 rejections
+- The plugin's own development runs on this same pipeline.
 - Just released, **1 star**, no users to brag about
 - Listed in the DSH Go market and on awesome-dsh-plugin
 
