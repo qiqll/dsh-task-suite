@@ -2,12 +2,21 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
-## Unreleased
+## 1.2.3 — 2026-12-04
+
+回应 dev.to 读者反馈：验收标准派发后被改窄、证据在本仓库之外、卡住的 worker 吃掉夜间预算。
+
+### 升级
+
+```sh
+dsh plugin --profile desktop add dsh-task-suite
+```
+
+升级后完整重启一次 DSH。升级前已派发、尚未验收的任务按 v1 指纹兼容比对，不会被误判为篡改。
 
 ### Added
 
-- **任务定义冻结**：认领任务时冻结标题、优先级、验收标准与「验收方式：自动」标记的 sha256 指纹，分别存一份在插件进程内存（worker 写不到）和 `current.json`（带 `def_v: 1`，供重启后恢复），也支持调度员通过 `task_accept` 的 `definition_hash` 参数加强校验。`task_accept`（含非 DONE 与任务行被删除）以及 `halt` / `resume` / `requeue` / P0 插队都会核对：被改动时自动把派发时的定义恢复回 backlog、不自动验收、不默认通过、挂「待决策」，`run.log` 记 `DEFINITION_DRIFT` 完整对比；任务行被删除时按冻结定义重建并挂「待决策」。只比对本任务的定义，不哈希整份 backlog；文件快照模式同样覆盖。
-
+- **任务定义冻结**：认领任务时冻结标题、优先级、验收标准、「验收方式：自动」标记与外部验证内容的 sha256 指纹，分别存一份在插件进程内存（worker 写不到）和 `current.json`（带 `def_v: 2`，供重启后恢复），也支持调度员通过 `task_accept` 的 `definition_hash` 参数加强校验。`task_accept`（含非 DONE 与任务行被删除）以及 `halt` / `resume` / `requeue` / P0 插队都会核对：被改动时自动把派发时的定义恢复回 backlog、不自动验收、不默认通过、挂「待决策」，`run.log` 记 `DEFINITION_DRIFT` 完整对比；任务行被删除时按冻结定义重建并挂「待决策」。只比对本任务的定义，不哈希整份 backlog；文件快照模式同样覆盖。
 - **外部验证（证据在本仓库之外）**：`task_add` 新增 `externalCheck`（inbox 用 `external_check`），写入备注「外部验证：…」并自动标「默认通过：否」；同名重复录入时也会补写，不会被「并入已有条目」静默吞掉。核对完可回「外部验证已核对 / 恢复默认通过」撤掉该标记（记录保留）。批量 `dsh-task --pass` 统一按 `verifyState().hold` 判定，不再维护第二份正则。这类任务不会自动验收、不会到期默认通过，交付后备注带 `⚠ 外部验证：…`（面板显示为 hold 原因），「怎么验」里写明发布 / 升级后要核对的命令或 URL。任务定义指纹同时冻结外部验证内容，worker 删掉它会被发现。`task_verify` / `task_add` 的描述明确说明：基线比对只覆盖本仓库的开工提交，共享 staging、另一个仓库、已部署服务不会回滚，比对结论不可信。
 - **硬超时与看门狗自动停可配置**：新增 `taskStaleMinutes`（默认 180 分钟，替代写死的 3 小时；写 0 会回落默认值）与 `watchdogAutoStopMin`（默认 0 = 只建议）；设为正值后，`IDLE`/`SPIN` 从首次命中起卡满该时长，看门狗与 `task_status` 的返回会明确写「该自动停」并给出停机 / 结案步骤（DSH 插件不能自己 interrupt subagent，由心跳会话执行）。
 
