@@ -150,6 +150,144 @@ BRIEF:
   await rm(dir, { recursive: true, force: true })
 }
 
+async function makeRedGreenProject({ git = true } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), git ? 'dsh-ts-rg-' : 'dsh-ts-rg-plain-'))
+  await mkdir(join(dir, 'tests'), { recursive: true })
+  await mkdir(join(dir, 'src'), { recursive: true })
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 1\n')
+  await writeFile(join(dir, 'tests/run.sh'), '#!/bin/bash\nout=0\nfor f in tests/*.test.mjs; do\n  [ -e "$f" ] || continue\n  node "$f" || out=1\ndone\nexit $out\n')
+  await chmod(join(dir, 'tests/run.sh'), 0o755)
+  await writeFile(join(dir, 'README.md'), 'red green project\n')
+  if (git) {
+    await sh(dir, 'git init -q && git config user.name t && git config user.email t@t')
+    await commit(dir, 'init')
+  }
+  return dir
+}
+
+/** 只改代码、不加测试；或加了天然会过的测试 —— 红转绿都要判 FAIL_NOT_RED。 */
+async function testRedGreenAcceptance() {
+  const dir = await makeRedGreenProject()
+  const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  await commit(dir, 'feat(core): T-001 fix with trivial test')
+  // 不标红转绿时行为不变：测试跑绿就算 PASS。
+  const plain = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh .', timeoutSec: 60 })
+  assert.equal(plain.verdict, 'PASS', JSON.stringify(plain))
+  const bad = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(bad.verdict, 'FAIL_NOT_RED', JSON.stringify(bad))
+  assert.match(bad.reason, /regression\.test\.mjs/)
+  // 真能抓住修复的测试：基线上红、交付后绿 → PASS，并留红转绿证据。
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await commit(dir, 'test(core): T-001 red-green regression test')
+  const good = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(good.verdict, 'PASS', JSON.stringify(good))
+  assert.equal(good.redgreen.ok, true)
+  assert.ok(good.redgreen.files.includes('tests/regression.test.mjs'), JSON.stringify(good.redgreen))
+  // 只改代码、没加测试 → 没有可核对的红线。
+  await rm(join(dir, 'tests/regression.test.mjs'), { force: true })
+  await commit(dir, 'chore(core): T-001 drop test')
+  const none = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(none.verdict, 'FAIL_NOT_RED', JSON.stringify(none))
+  assert.match(none.reason, /没有新增或修改/)
+  await rm(dir, { recursive: true, force: true })
+
+  // 基线本来就有一个无关的既有失败时：天然会过的测试不能借这层红蒙混过关。
+  const dir2 = await makeRedGreenProject()
+  await writeFile(join(dir2, 'tests/old.test.mjs'), "throw new Error('OLD_BREAKAGE')\n")
+  const start2 = await commit(dir2, 'baseline with preexisting failure')
+  await writeFile(join(dir2, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir2, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  await commit(dir2, 'feat(core): T-001 fix with trivial test')
+  const pre = await verifyTests({ root: dir2, startSha: start2, testCmd: 'bash tests/run.sh .', timeoutSec: 60 })
+  assert.equal(pre.verdict, 'PASS_PREEXISTING', JSON.stringify(pre))
+  const preBad = await verifyTests({ root: dir2, startSha: start2, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(preBad.verdict, 'FAIL_NOT_RED', JSON.stringify(preBad))
+  await writeFile(join(dir2, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await commit(dir2, 'test(core): T-001 real regression test')
+  const preGood = await verifyTests({ root: dir2, startSha: start2, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
+  assert.equal(preGood.verdict, 'PASS_PREEXISTING', JSON.stringify(preGood))
+  assert.equal(preGood.redgreen.ok, true)
+  await rm(dir2, { recursive: true, force: true })
+}
+
+/** 验收流：标了「验收方式：红转绿」时天然会过的测试被拒，换成真回归测试后进待验证。 */
+async function testRedGreenAcceptFlow() {
+  const dir = await makeRedGreenProject()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '红转绿验收', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh', note: '验收方式：红转绿' }])
+  await store.saveBacklog(data.backlog)
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  assert.match(claim.prompt, /红转绿/)
+  let cur = await store.readCurrent()
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  const sha = await commit(dir, 'feat(core): T-001 fix with trivial test')
+  const report = reportBlock({
+    NONCE: cur.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: cur.start_sha, COMMITS: sha,
+    CHANGES: 'src/value.js tests/regression.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+    TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+    TEST_CHANGES: '仅新增 1 个用例', GATE: '自查，无高风险',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh',
+    DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '先红后绿：天然会过的测试。',
+  })
+  const rejected = await acceptReport({ store, reportText: report, rollback: false, config })
+  assert.equal(rejected.test.verdict, 'FAIL_NOT_RED', JSON.stringify(rejected.test))
+  assert.equal(rejected.status, '待开始')
+  let after = await store.load()
+  assert.match(after.backlog.tasks[0].note, /先红后绿验收不通过/)
+  // 换成真回归测试后同一任务重交 → 待验证（新基线已含上次的 fix：这次再改一版实现，测试要在新基线上红）
+  const t = after.backlog.tasks[0]
+  await claimTask({ store, backlog: after.backlog, task: t, mode: 'manual', dirtyPaths: [] })
+  cur = await store.readCurrent()
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 3\n')
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 3)\n")
+  const sha2 = await commit(dir, 'test(core): T-001 real regression test')
+  const report2 = reportBlock({
+    NONCE: cur.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: cur.start_sha, COMMITS: sha2,
+    CHANGES: 'src/value.js tests/regression.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+    TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+    TEST_CHANGES: '仅新增 1 个用例', GATE: '自查，无高风险',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh',
+    DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '先红后绿：真回归测试。',
+  })
+  const accepted = await acceptReport({ store, reportText: report2, rollback: false, config })
+  assert.equal(accepted.status, '待验证', JSON.stringify(accepted.test))
+  after = await store.load()
+  assert.match(after.backlog.tasks[0].note, /先红后绿已核对/)
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** 文件快照模式同样适用：新增测试盖到开工快照上重跑。 */
+async function testRedGreenFileMode() {
+  const dir = await makeRedGreenProject({ git: false })
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '非 git 红转绿', priority: 'P2', module: 'plain', acceptance: 'bash tests/run.sh', note: '验收方式：红转绿' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  assert.equal(claim.mode, 'file')
+  const cur = await store.readCurrent()
+  const opts = {
+    root: dir, testCmd: 'bash tests/run.sh .', timeoutSec: 60, mode: 'file',
+    snapshot: cur.snapshot, stateRel: store.rel(store.dir), ignore: store.config.snapshotIgnore,
+  }
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  const bad = await verifyTests({ ...opts, startSha: cur.start_sha, redGreen: true })
+  assert.equal(bad.verdict, 'FAIL_NOT_RED', JSON.stringify(bad))
+  await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  const good = await verifyTests({ ...opts, startSha: cur.start_sha, redGreen: true })
+  assert.equal(good.verdict, 'PASS', JSON.stringify(good))
+  assert.equal(good.redgreen.ok, true)
+  await rm(dir, { recursive: true, force: true })
+}
+
 async function testVerifyAndWeakening() {
   const dir = await makeRepo()
   // tests/run.sh is already pass-through; make a real test file with a failure line and exit 1.
@@ -1598,6 +1736,9 @@ async function testExternalEdgeCases() {
 async function main() {  const tests = [
     ['backlog store + add + parse', testBacklogStore],
     ['verify tests + weakening audit', testVerifyAndWeakening],
+    ['先红后绿：天然会过的测试判 FAIL_NOT_RED，真回归测试 PASS', testRedGreenAcceptance],
+    ['先红后绿：验收流里拒掉天然会过的测试，换真测试后进待验证', testRedGreenAcceptFlow],
+    ['先红后绿：文件快照模式同样核对', testRedGreenFileMode],
     ['loop start / inbox merge / decision report', testDecisionAndInbox],
     ['claim + accept happy path + nonce gate', testClaimAcceptHappy],
     ['file mode: claim + accept happy path', testFileModeHappy],
