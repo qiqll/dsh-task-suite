@@ -7,7 +7,7 @@ import { runProcess, gitText, shellQuote } from './lib/util.js'
 import { TaskStore } from './lib/store.js'
 import { addTasks, nextTask, claimTask, buildStatusReport, confirmTask, staleMs } from './lib/tasks.js'
 import { acceptReport } from './lib/accept.js'
-import { verifyTests, checkTestWeakening } from './lib/verify.js'
+import { verifyTests, checkTestWeakening, parseFailures } from './lib/verify.js'
 import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog } from './lib/loop.js'
 import { currentWork } from './lib/tasks.js'
 import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState } from './lib/verifyflow.js'
@@ -235,7 +235,7 @@ async function testRedGreenAcceptance() {
   await commit(dir3, 'feat(core): T-001 append trivial assert')
   const sameFile = await verifyTests({ root: dir3, startSha: start3, testCmd: 'bash tests/run.sh .', timeoutSec: 60, redGreen: true })
   assert.equal(sameFile.verdict, 'FAIL_NOT_RED', JSON.stringify(sameFile))
-  assert.match(sameFile.reason, /没有一条归属到新增测试/)
+  assert.match(sameFile.reason, /没有一条(来自|归属到)新增测试/)
   await rm(dir3, { recursive: true, force: true })
 
   // 删掉基线里的坏用例 + 加天然会过的测试：基线重跑时坏用例还在，不能算红（reviewer 复现 1a）。
@@ -472,6 +472,172 @@ async function testRedGreenAmbiguous() {
   await rm(dir, { recursive: true, force: true })
 }
 
+/** 第 4 轮第 8 条：parseFailures 的边界——带空格的上下文路径、用例名里的 ` - `、setup ERROR。 */
+function testParseFailureEdges() {
+  const spaced = parseFailures('test at tests/with space.test.mjs:3:1\n✖ value is 2 (0.5ms)')
+  assert.equal(spaced.entries[0].file, 'tests/with space.test.mjs', JSON.stringify(spaced.entries))
+  assert.equal(spaced.entries[0].name, 'value is 2')
+  const dashed = parseFailures('FAILED tests/test_x.py::test_a - test_b - AssertionError: assert 1')
+  assert.equal(dashed.entries[0].name, 'test_a - test_b', JSON.stringify(dashed.entries))
+  const plain = parseFailures('FAILED tests/test_x.py::test_a - AssertionError: assert 1')
+  assert.equal(plain.entries[0].name, 'test_a', JSON.stringify(plain.entries))
+  const setup = parseFailures('ERROR tests/test_x.py::test_setup - RuntimeError: boom')
+  assert.equal(setup.entries.length, 0, JSON.stringify(setup.entries))
+  assert.equal(setup.envErrors.length, 1)
+}
+
+/** 第 4 轮第 2、3 条：文件级条目不算归因；unsure 只看新条目（基线本来就有的文件级失败不能把判定拖成 ambiguous）。 */
+async function testRedGreenFileLevel() {
+  // 2a) vitest 只给 `FAIL 文件`（没有用例名）：不能算 PASS。
+  const dir = await makeRedGreenProject()
+  await writeFile(join(dir, 'tests/run.sh'), [
+    '#!/bin/bash',
+    'out=0',
+    'for f in tests/*.test.mjs; do',
+    '  [ -e "$f" ] || continue',
+    '  node "$f" || { echo "FAIL $f"; out=1; }',
+    'done',
+    'exit $out',
+    '',
+  ].join('\n'))
+  await chmod(join(dir, 'tests/run.sh'), 0o755)
+  await commit(dir, 'chore: file-level runner')
+  const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir, 'tests/new.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await commit(dir, 'fix(core): T-001 file-level only')
+  const fileOnly = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh .', timeoutSec: 120, redGreen: true })
+  assert.equal(fileOnly.verdict, 'RED_GREEN_AMBIGUOUS', JSON.stringify(fileOnly))
+  assert.match(fileOnly.reason, /文件级|归到新增测试/)
+
+  // 2b) 基线本来就有文件级失败 + 新加一个天然会过的测试 → 应是 FAIL_NOT_RED，不能被拖成 ambiguous。
+  const dir2 = await makeRedGreenProject()
+  await writeFile(join(dir2, 'tests/old.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 2)\n")
+  await writeFile(join(dir2, 'tests/run.sh'), [
+    '#!/bin/bash',
+    'out=0',
+    'for f in tests/*.test.mjs; do',
+    '  [ -e "$f" ] || continue',
+    '  node "$f" || { echo "FAIL $f"; out=1; }',
+    'done',
+    'exit $out',
+    '',
+  ].join('\n'))
+  await chmod(join(dir2, 'tests/run.sh'), 0o755)
+  await commit(dir2, 'test(core): T-001 preexisting file-level failure')
+  const start2 = (await gitText(dir2, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir2, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir2, 'tests/new.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  await commit(dir2, 'fix(core): T-001 trivial test')
+  const notRed = await verifyTests({ root: dir2, startSha: start2, testCmd: 'bash tests/run.sh .', timeoutSec: 120, redGreen: true })
+  assert.equal(notRed.verdict, 'FAIL_NOT_RED', JSON.stringify(notRed))
+  await rm(dir, { recursive: true, force: true })
+  await rm(dir2, { recursive: true, force: true })
+}
+
+/** 造一个「红转绿无法归因」的基线项目：裸用例名 runner + 有两个断言的旧测试。 */
+async function makeAmbiguousBase() {
+  const dir = await makeRedGreenProject()
+  await writeFile(join(dir, 'tests/old.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\nassert.equal(2, 2)\n")
+  await writeFile(join(dir, 'tests/run.sh'), [
+    '#!/bin/bash',
+    'out=0',
+    'for f in tests/*.test.mjs; do',
+    '  [ -e "$f" ] || continue',
+    '  node "$f" || { echo "✖ ${f##*/} failed"; out=1; }',
+    'done',
+    'exit $out',
+    '',
+  ].join('\n'))
+  await chmod(join(dir, 'tests/run.sh'), 0o755)
+  await commit(dir, 'test(core): T-001 seed old test')
+  return dir
+}
+
+/** 交付：改弱旧测试（净少一条断言）+ 两个新测试（裸名 runner）+ 修实现。 */
+async function applyAmbiguousDelivery(dir) {
+  await writeFile(join(dir, 'tests/old.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir, 'tests/one.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await writeFile(join(dir, 'tests/two.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  return commit(dir, 'fix(core): T-001 two tests bare runner')
+}
+
+/** 第 4 轮第 1、4、9 条：AMBIGUOUS 不跳门禁、计入自动失败且只给一次机会。 */
+async function testRedGreenAmbiguousFlow() {
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  const dir = await makeAmbiguousBase()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  let data = await store.load()
+  addTasks(data.backlog, [{ title: '红转绿歧义', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh .', note: '验收方式：红转绿' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const sha = await applyAmbiguousDelivery(dir)
+  const res = await acceptReport({
+    store, config,
+    reportText: reportBlock({
+      NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: sha,
+      CHANGES: 'src/value.js tests/one.test.mjs tests/two.test.mjs tests/old.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+      TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+      TEST_CHANGES: '—', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh .（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh .',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '歧义 + 改弱。',
+    }),
+  })
+  assert.equal(res.status, '待决策', JSON.stringify(res))
+  data = await store.load()
+  const questions = data.backlog.decisions.map(d => d.question).join(' | ')
+  assert.match(questions, /测试改动需确认/, 'AMBIGUOUS 不能跳过测试改弱门禁')
+  assert.match(questions, /先红后绿无法自动核对/)
+  const t = data.backlog.tasks[0]
+  assert.match(t.note, /自动失败×1/, 'AMBIGUOUS 必须计入自动失败次数')
+  assert.doesNotMatch(t.note, /自动失败×2/)
+
+  // 第二次：已经给过一次机会 → 直接按不通过处理（自动失败×2 → 阻塞），不再转待决策。
+  const dir2 = await makeAmbiguousBase()
+  const store2 = new TaskStore(dir2, { stateDir: '.dsh/tasks' })
+  await store2.init()
+  data = await store2.load()
+  addTasks(data.backlog, [{ title: '红转绿歧义再来', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh .', note: '验收方式：红转绿；自动失败×1：上次无法判定；先红后绿待决策（2026-01-01）：上次无法判定' }])
+  await store2.saveBacklog(data.backlog)
+  const claim2 = await claimTask({ store: store2, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const sha2 = await applyAmbiguousDelivery(dir2)
+  const res2 = await acceptReport({
+    store: store2, config,
+    reportText: reportBlock({
+      NONCE: claim2.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim2.startSha, COMMITS: sha2,
+      CHANGES: 'src/value.js tests/one.test.mjs tests/two.test.mjs tests/old.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+      TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+      TEST_CHANGES: '—', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh .（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh .',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '第二次歧义。',
+    }),
+  })
+  assert.notEqual(res2.status, '待决策', JSON.stringify(res2))
+  assert.equal(res2.action, 'retry_or_stop', JSON.stringify(res2))
+  await rm(dir, { recursive: true, force: true })
+  await rm(dir2, { recursive: true, force: true })
+}
+
+/** 第 4 轮第 6 条：TEST_CMD 里当参数传的源码不能被 overlay 进基线。 */
+async function testRedGreenEntryOnlyOverlay() {
+  const dir = await makeRedGreenProject()
+  await writeFile(join(dir, 'run-check.sh'), '#!/bin/bash\nnode tests/old.test.mjs\n')
+  await chmod(join(dir, 'run-check.sh'), 0o755)
+  await writeFile(join(dir, 'tests/old.test.mjs'), '// old\n')
+  await commit(dir, 'chore: add root runner')
+  const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  await writeFile(join(dir, 'src/value.js'), 'export const value = 2\n')
+  await writeFile(join(dir, 'tests/x.test.mjs'), "import assert from 'node:assert'\nimport { value } from '../src/value.js'\nassert.equal(value, 2)\n")
+  await writeFile(join(dir, 'run-check.sh'), '#!/bin/bash\nnode tests/x.test.mjs || { echo "FAILED tests/x.test.mjs::x"; exit 1; }\n')
+  await chmod(join(dir, 'run-check.sh'), 0o755)
+  await commit(dir, 'fix(core): T-001 runner takes source as arg')
+  const res = await verifyTests({ root: dir, startSha: start, testCmd: 'bash run-check.sh tests/x.test.mjs src/value.js', timeoutSec: 120, redGreen: true })
+  assert.equal(res.verdict, 'PASS', JSON.stringify(res))
+  await rm(dir, { recursive: true, force: true })
+}
+
 /** 验收流：标了「验收方式：红转绿」时天然会过的测试被拒，换成真回归测试后进待验证。 */
 async function testRedGreenAcceptFlow() {
   const dir = await makeRedGreenProject()
@@ -556,9 +722,10 @@ async function testRedGreenDefinitionFrozen() {
   restoreDefinition(data.backlog.tasks[0], drift.frozen)
   assert.match(data.backlog.tasks[0].note, /验收方式：红转绿/)
 
-  // reviewer 第 7 条：进程重启（内存冻结值丢失）后，把 current.json 降级成自洽的 v2 记录 + 删掉备注标记。
-  // 用 run.log 里的派发记录当锚点：派发时要求红转绿，现在两边都没有 → 判篡改、挂起，不静默关掉门禁。
+  // 第 4 轮第 5 条：进程重启（内存冻结值丢失）后，把 current.json 降级成自洽的 v2 记录 + 删掉备注标记。
+  // 可信锚点是调度员派发时记下、验收时传回的 definition_hash（不经 worker）；run.log 不再当锚点。
   _clearFrozenDefinitions()
+  const dispatchedHash = cur.definition_hash
   const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
   await writeFile(join(dir, 'tests/regression.test.mjs'), "import assert from 'node:assert'\nassert.equal(1, 1)\n")
   const sha = await commit(dir, 'test(core): T-001 v2 downgrade attempt')
@@ -571,6 +738,7 @@ async function testRedGreenDefinitionFrozen() {
   const downgraded = await acceptReport({
     store,
     config,
+    expectedHash: dispatchedHash,
     reportText: reportBlock({
       NONCE: curNow.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: curNow.start_sha, COMMITS: sha,
       CHANGES: 'tests/regression.test.mjs', TEST_CMD: 'bash tests/run.sh .',
@@ -582,7 +750,7 @@ async function testRedGreenDefinitionFrozen() {
   })
   assert.notEqual(downgraded.action, 'auto_accept', JSON.stringify(downgraded))
   assert.ok(downgraded.drift?.tampered, JSON.stringify(downgraded.drift))
-  assert.match(downgraded.drift.reason, /派发记录|降级/)
+  assert.match(downgraded.drift.reason, /指纹|降级/)
   await store.clearCurrent()
   await rm(dir, { recursive: true, force: true })
 }
@@ -620,7 +788,7 @@ async function testRedGreenPytest() {
   await commit(dir2, 'fix + trivial test')
   const pre = await verifyTests({ root: dir2, startSha: start2, testCmd: 'python3 -m pytest tests -q', timeoutSec: 120, redGreen: true })
   assert.equal(pre.verdict, 'FAIL_NOT_RED', JSON.stringify(pre))
-  assert.match(pre.reason, /没有一条归属到新增测试/)
+  assert.match(pre.reason, /没有一条(来自|归属到)新增测试/)
   // 另一个文件里加真能抓住修复的用例（实现改成 2，测试断言 2；基线是 1）→ 既有失败之外有归属，才算过。
   // 同尺寸覆盖 + 同一秒内会命中 Python 的 pyc mtime+size 缓存，这里让实现文件大小也变一下。
   await writeFile(join(dir2, 'src/value.py'), 'VALUE = 2  # 修复后\n')
@@ -2115,6 +2283,10 @@ async function main() {  const tests = [
     ['先红后绿：真回归不被误判（cd 子目录 / vitest / node --test / ENOENT / 空格路径 / 自定义 runner）', testRedGreenFalseRed],
     ['先红后绿：两遍重跑相互隔离，状态文件不垫红', testRedGreenStateLeak],
     ['先红后绿：格式对不上转待决策，不指控 worker', testRedGreenAmbiguous],
+    ['先红后绿：失败 id 解析边界（空格路径 / 用例名含 - / setup ERROR）', testParseFailureEdges],
+    ['先红后绿：文件级失败不算归因，既有文件级失败不拖成待决策', testRedGreenFileLevel],
+    ['先红后绿：无法归因不跳门禁、计自动失败且只给一次机会', testRedGreenAmbiguousFlow],
+    ['先红后绿：TEST_CMD 只 overlay 入口脚本，不 overlay 参数里的源码', testRedGreenEntryOnlyOverlay],
     ['先红后绿：文件快照模式同样核对', testRedGreenFileMode],
     ['loop start / inbox merge / decision report', testDecisionAndInbox],
     ['claim + accept happy path + nonce gate', testClaimAcceptHappy],
