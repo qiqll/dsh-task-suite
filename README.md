@@ -165,6 +165,11 @@ Stopping: `task_loop action=stop reason="..."`. Interrupting mid-flight: `interr
 `task_loop action=halt` (keeps commits, no rollback). Continue with `action=resume`
 (re-dispatch the same task from its checkpoint) or `action=requeue` to put it back.
 
+Before dispatching, `tick` checks the git tree and reminds you about uncommitted changes: they exist
+before the worker starts, so they easily get counted as the worker's changes or skew the test baseline.
+Set `requireCleanTree: true` to hang the picked task as “needs decision” instead of dispatching until the
+tree is clean (clean up, answer the decision, then tick again).
+
 ## State and layout
 
 ```text
@@ -296,6 +301,7 @@ Override in `cordis.patch.yml` under `config`:
 | `maxNoprog` | `3` | Consecutive no-progress rounds before auto-stop |
 | `maxDerivedPerParent` | `3` | Derived tasks per parent |
 | `maxDerivedDepth` | `2` | Derived depth limit |
+| `requireCleanTree` | `false` | Pre-dispatch check: `true` hangs the picked task as “needs decision” instead of dispatching when the git tree has uncommitted changes (default only warns in the tick text) |
 | `mode` | `auto` | `auto` / `git` / `file`; force `file` to use snapshots even in a git repo |
 | `snapshotIgnore` | `[]` | Extra relative paths or `*` globs to exclude |
 | `snapshotMaxBytes` | `536870912` | Snapshot size cap (512 MB) |

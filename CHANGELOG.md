@@ -7,10 +7,12 @@
 ### Added
 
 - **看门狗 nudge→建议停止的宽限可配置**：新增 `watchdogNudgeGraceMin`（默认 40 分钟，替代写死的 40）。`IDLE` 时输出停摆超过 `watchdogIdleMin + watchdogNudgeGraceMin` 就给出「建议停止」与停机步骤，未到仍只建议 nudge；写 0 / 非数字回落默认 40。
+- **派发前脏文件检查**：`task_loop tick` 在 git 工作区有未提交改动时会在返回文本里提醒 —— 这些改动在 worker 开工前就存在，容易被当成本任务的改动、或让测试基线失真。新增 `requireCleanTree`（默认 `false`）：设为 `true` 时不再派发，而是把待派发的任务挂「待决策」并返回 `action=decision`，同一状况只挂一条；清理工作区并答复后 tick 会自动重新派发。文件快照模式按开工快照比对，不做该检查。
 
 ### Fixed
 
 - `IDLE` 已超过宽限期时，`WATCHDOG` 行与 `task_status` 返回的建议由「建议 nudge，仍无输出则建议停止」改为「建议停止」，与同一段文本里的停机步骤一致。
+- `dirtyPaths` 改用原始 `git status --porcelain` 输出解析：整段 trim 会吃掉首行状态码前的空格，把 ` M .gitignore` 读成 `gitignore`（开工脏文件清单、验收遗留文件检查与本次派发提醒都会显示错的路径）。
 
 ## 1.2.3 — 2026-12-04
 

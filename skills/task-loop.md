@@ -33,6 +33,9 @@
 | `stop` | 转 E。 |
 | `halted` | 复述断点，问需求方下一步。 |
 | `not_running` | 说明未启动；需求方要自动跑就 `task_loop action=start`。 |
+| `decision` | 工作区有未提交改动、`requireCleanTree=true`，待派发任务已挂「待决策」且**没有**派发：把问题与选项转告需求方，等清理工作区并答复后 tick。同一状况只挂一条，不会给下一个任务重复挂。 |
+
+**派发前脏文件检查**：`tick` 在认领前检查 git 工作区，有未提交改动就在返回文本里提醒 —— 它们在 worker 开工前就存在，容易被当成本任务的改动、或让测试基线失真。`requireCleanTree=true` 时不派发（见上表 `decision`）；文件快照模式按开工快照比对，不做这个检查。
 
 2. **P0 插队**：只有线上故障 / 数据错误 / 安全漏洞才打断进行中任务。用 `task_pick task_id=<P0> interrupt=true`，它会先把当前任务标 `halted`（不回滚），再认领 P0；然后派 worker。
 

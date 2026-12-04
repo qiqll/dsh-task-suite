@@ -1082,6 +1082,77 @@ async function testHaltResumeRequeue() {
   await rm(dir, { recursive: true, force: true })
 }
 
+/** T-022：默认只提醒 —— 有脏文件时 tick 返回文本带提醒，但仍照常派发（脏文件进开工基线）。 */
+async function testDispatchDirtyTreeWarn() {
+  const dir = await makeRepo()
+  await writeFile(join(dir, '.gitignore'), '.dsh/tasks/\n')
+  await commit(dir, 'ignore task state')
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '脏文件提醒', priority: 'P2', module: '调度', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  await writeFile(join(dir, 'wip.txt'), 'local wip\n')
+  // 已跟踪文件的改动排在第一条（` M README.md`）：顺带回归 dirtyPaths 不能吃掉状态码前的空格。
+  await writeFile(join(dir, 'README.md'), 'local edit\n')
+  const config = { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  await startLoop({ store, config, max: 5, hours: 8 })
+  const tick = await loopTick({ store, config })
+  assert.equal(tick.action, 'dispatch', JSON.stringify(tick))
+  assert.match(tick.text, /未提交改动/)
+  assert.match(tick.text, /README\.md/)
+  assert.match(tick.text, /wip\.txt/)
+  assert.match(tick.text, /requireCleanTree=true/)
+  assert.deepEqual(tick.current.dirty, ['README.md', 'wip.txt'])
+  assert.match(tick.worker_prompt, /开工时的脏文件[\s\S]*wip\.txt/)
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** T-022：requireCleanTree=true 时有脏文件就不派发，把待派发任务挂「待决策」；清理 + 答复后恢复。 */
+async function testDispatchDirtyTreeRequireClean() {
+  const dir = await makeRepo()
+  await writeFile(join(dir, '.gitignore'), '.dsh/tasks/\n')
+  await commit(dir, 'ignore task state')
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [
+    { title: '脏文件拦截 A', priority: 'P2', module: '调度', acceptance: 'bash tests/run.sh' },
+    { title: '脏文件拦截 B', priority: 'P2', module: '调度', acceptance: 'bash tests/run.sh' },
+  ])
+  await store.saveBacklog(data.backlog)
+  await writeFile(join(dir, 'wip.txt'), 'local wip\n')
+  const config = { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3, maxDerivedPerParent: 3, maxDerivedDepth: 2, requireCleanTree: true }
+  await startLoop({ store, config, max: 5, hours: 8 })
+  const tick = await loopTick({ store, config })
+  assert.equal(tick.action, 'decision', JSON.stringify(tick))
+  assert.equal(await store.readCurrent(), null)
+  assert.match(tick.text, /未派发/)
+  assert.match(tick.text, /待决策/)
+  assert.match(tick.text, /wip\.txt/)
+  let after = await store.load()
+  assert.equal(after.backlog.decisions.length, 1)
+  assert.match(after.backlog.decisions[0].question, /未提交改动/)
+  assert.match(after.backlog.decisions[0].options, /A（推荐）/)
+  assert.equal(after.backlog.tasks.find(t => t.id === 'T-001').status, '待决策')
+  // 同一状况下再 tick：不派发，也不给下一个任务重复挂一条
+  const again = await loopTick({ store, config })
+  assert.equal(again.action, 'decision', JSON.stringify(again))
+  assert.match(again.text, /还没答复/)
+  after = await store.load()
+  assert.equal(after.backlog.decisions.length, 1)
+  assert.equal(after.backlog.tasks.find(t => t.id === 'T-002').status, '待开始')
+  // 清理工作区 + 答复后恢复派发
+  await rm(join(dir, 'wip.txt'))
+  const routed = await routeDecision(store, after.backlog, 'T-001', 'A（推荐）清理后继续')
+  assert.equal(routed.action, 'answer')
+  const tick2 = await loopTick({ store, config })
+  assert.equal(tick2.action, 'dispatch', JSON.stringify(tick2))
+  assert.equal(tick2.task.id, 'T-001')
+  assert.doesNotMatch(tick2.text, /未提交改动/)
+  await rm(dir, { recursive: true, force: true })
+}
+
 async function testVerifyTimeoutConfig() {
   const dir = await makeRepo()
   const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
@@ -2361,6 +2432,8 @@ async function main() {  const tests = [
     ['file mode: FAIL_NEW baseline', testFileModeFailNew],
     ['file mode: weakening + rollback', testFileModeWeakeningAndRollback],
     ['halt / resume / requeue', testHaltResumeRequeue],
+    ['派发前脏文件：tick 返回提醒（默认照常派发）', testDispatchDirtyTreeWarn],
+    ['派发前脏文件：requireCleanTree 挂待决策不派发，清理后恢复', testDispatchDirtyTreeRequireClean],
     ['待验证超时配置：缺省 7 / 0 关闭 / 旧 backlog 兼容', testVerifyTimeoutConfig],
     ['待验证：到期前提示 + 超时默认通过 + 不可达转待决策', testVerifyTimeoutPass],
     ['待验证：老报告待补 + 别默认通过 hold', testManualVerifyHold],

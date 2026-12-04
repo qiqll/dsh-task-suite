@@ -165,6 +165,10 @@ task_loop action=tick        # 派下一个
 `task_loop action=halt`（保留提交，不回滚）。叫停后继续用 `action=resume`
 （同一任务带断点重派），放回队列用 `action=requeue`。
 
+派发前 `tick` 会检查 git 工作区：有未提交改动时在返回文本里提醒 —— 这些改动在 worker 开工前就存在，
+容易被当成本任务的改动、或让测试基线失真。开启 `requireCleanTree: true` 后改为把待派发任务挂
+「待决策」不派发，清理干净工作区并答复后再 tick 即可恢复。
+
 ## 状态与目录
 
 ```text
@@ -297,6 +301,7 @@ BRIEF:
 | `maxNoprog` | `3` | 连续无进展自动停机 |
 | `maxDerivedPerParent` | `3` | 单任务衍生上限 |
 | `maxDerivedDepth` | `2` | 衍生层级上限 |
+| `requireCleanTree` | `false` | 派发前检查工作区：`true` 时有未提交改动就挂「待决策」不派发（默认只在 tick 文本里提醒） |
 | `mode` | `auto` | `auto` / `git` / `file`；强制文件模式可让 git 仓库也走快照 |
 | `snapshotIgnore` | `[]` | 额外排除的相对路径或 `*` glob |
 | `snapshotMaxBytes` | `536870912` | 单次快照体积上限（512MB） |
