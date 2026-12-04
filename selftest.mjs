@@ -3058,6 +3058,65 @@ async function testExternalEdgeCases() {
   await rm(dir, { recursive: true, force: true })
 }
 
+// T-036：task-loop skill 拆成主干 + 按需子文档后，守住体积、主干与引用一致性。
+async function testSkillDocs() {
+  const root = fileURLToPath(new URL('.', import.meta.url))
+  const skillsDir = join(root, 'skills')
+  const mainPath = join(skillsDir, 'task-loop.md')
+  const main = await readFile(mainPath, 'utf8')
+  const bytes = (await stat(mainPath)).size
+
+  // 1) 主文件只留主干：≤ 8KB，且 start / tick / accept / halt / stop 都在
+  assert.ok(bytes <= 8 * 1024, `task-loop.md 应 ≤ 8KB，实际 ${bytes} 字节`)
+  for (const marker of ['task_loop action=start', 'task_loop action=tick', 'task_accept', 'task_loop action=halt', 'task_loop action=stop']) {
+    assert.ok(main.includes(marker), `task-loop.md 缺少主干内容：${marker}`)
+  }
+  assert.match(main, /按需细读/, '主文件应说明子文档是按「需要时读」而不是一开始全读')
+
+  // 2) 子文档在 skills/reference/ 下，且都被主文件链接引用
+  const refs = [...new Set([...main.matchAll(/reference\/(loop-[a-z-]+\.md)/g)].map(m => m[1]))].sort()
+  assert.deepEqual(refs, ['loop-notify.md', 'loop-recovery.md', 'loop-watchdog.md'], `主文件引用的子文档：${refs.join(', ') || '无'}`)
+  const bodies = {}
+  for (const name of refs) {
+    const body = await readFile(join(skillsDir, 'reference', name), 'utf8')
+    assert.ok(body.trim().length > 400, `${name} 内容过少，疑似空壳`)
+    bodies[name] = body
+  }
+
+  // 3) 被搬走的分支细节确实落到了子文档（防止主文件删了、子文档没接住）
+  for (const marker of ['resume', 'requeue', 'send_message', 'taskStaleMinutes']) {
+    assert.ok(bodies['loop-recovery.md'].includes(marker), `loop-recovery.md 缺少 ${marker}`)
+  }
+  for (const marker of ['watchdogIdleMin', 'watchdogSpinMin', 'watchdogAutoStopMin', 'TIMEOUT_PASS']) {
+    assert.ok(bodies['loop-watchdog.md'].includes(marker), `loop-watchdog.md 缺少 ${marker}`)
+  }
+  for (const marker of ['TASK_NOTIFY', '--tick-check', 'DISPATCH']) {
+    assert.ok(bodies['loop-notify.md'].includes(marker), `loop-notify.md 缺少 ${marker}`)
+  }
+
+  // 4) npm 发布清单覆盖新文件（skills/*.md 不含子目录，必须显式加 skills/reference/*.md）
+  const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
+  const covered = (rel) => (pkg.files || []).some((entry) => {
+    const star = entry.lastIndexOf('*')
+    if (star < 0) return entry === rel
+    const prefix = entry.slice(0, star)
+    const rest = rel.slice(prefix.length)
+    return rel.startsWith(prefix) && Boolean(rest) && !rest.includes('/')
+  })
+  for (const name of refs) {
+    const rel = `skills/reference/${name}`
+    assert.ok(covered(rel), `package.json files[] 未覆盖 ${rel}`)
+  }
+
+  // 5) 两个 README 都给了子文档入口
+  for (const readme of ['README.md', 'README.zh-CN.md']) {
+    const text = await readFile(join(root, readme), 'utf8')
+    for (const name of refs) {
+      assert.ok(text.includes(`skills/reference/${name}`), `${readme} 未提到 skills/reference/${name}`)
+    }
+  }
+}
+
 async function main() {  const tests = [
     ['backlog store + add + parse', testBacklogStore],
     ['verify tests + weakening audit', testVerifyAndWeakening],
@@ -3115,6 +3174,7 @@ async function main() {  const tests = [
     ['硬超时与看门狗自动停：taskStaleMinutes / watchdogAutoStopMin', testStaleAndAutoStop],
     ['外部验证：录入即 hold、指纹冻结、交付带标记不自动验收', testExternalVerification],
     ['任务定义冻结加固：防篡改 current / 规则 b 字段 / 伪造前导子句 / 反斜杠往返 / halt 恢复 / 删行重建', testDefinitionHardening],
+    ['skill 文档：主文件 ≤8KB 且含主干，子文档按需引用、打包清单与 README 覆盖', testSkillDocs],
   ]
   for (const [name, fn] of tests) {
     try {
