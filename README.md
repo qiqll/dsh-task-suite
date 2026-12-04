@@ -284,7 +284,9 @@ File mode keeps `TEST_CMD`, the weakening audit, the nonce, and the leftover-fil
   `-k/--deselect/--ignore/--lf/--collect-only/--passWithNoTests` are rejected;
   any modified/deleted test file must be covered by the command's path arguments.
 - **Weakening audit**: deleted cases, moved files, skip/xfail, commented assertions, a net decrease in assertions,
-  and test-config ignores all raise warnings; DONE with warnings → needs decision.
+  and test-config ignores all raise warnings; when the report's `TEST_CHANGES` explains each affected file, they only raise
+  the "⚠ tests changed" hold marker, otherwise the delivery fails and goes back to todo (folding into the same failure as an
+  ambiguous red-green verdict instead of opening a second decision).
 - **High-risk paths**: auth, payments, migrations, deployment, CI, dependency manifests, etc.; when hit, the report must include
   `GATE` and `ASSUMPTIONS`, otherwise it goes to manual review.
 

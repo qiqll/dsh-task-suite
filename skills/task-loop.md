@@ -52,7 +52,7 @@
 ## C. 验收（worker 完成通知到达时）
 
 1. 从通知里找 `=== TASK-AUTO REPORT ===` 到 `=== END REPORT ===` 的报告块。找不到 → 若 worker 已结束，按 **FAILED（无报告）** 处理；仍在运行则等。
-2. 调 `task_accept report=<报告块原文> definition_hash=<派发时 task_loop tick / task_pick 返回的 definition_hash>`。它会做机器闸门：nonce 一致性、任务定义指纹（派发时冻结的标题 / 优先级 / 验收标准 / 验收方式，内存与 current.json 双重校验；被改动或任务行消失时恢复派发时的定义并挂待决策，不自动验收、不默认通过；worker 报失败或被叫停时同样检查）、提交归属（每个提交必须含任务 ID 且在 COMMITS 里）、越界/遗留文件、用基线 worktree 重跑 `TEST_CMD` 比对失败、测试改弱审计（告警涉及的文件都要在报告 `TEST_CHANGES` 里说明，否则挂待决策）、高风险路径（含 `package.json` / `pyproject.toml` 依赖段变化与 lock 文件；只加 npm script 不算）。**不要信 worker 自报的测试结果。** 指纹不从 worker 能改的文件里取：忘了传时按插件进程内派发时冻结的副本兜底（会在返回里注明），插件中途重启过则拒绝验收，需重新派发。
+2. 调 `task_accept report=<报告块原文> definition_hash=<派发时 task_loop tick / task_pick 返回的 definition_hash>`。它会做机器闸门：nonce 一致性、任务定义指纹（派发时冻结的标题 / 优先级 / 验收标准 / 验收方式，内存与 current.json 双重校验；被改动或任务行消失时恢复派发时的定义并挂待决策，不自动验收、不默认通过；worker 报失败或被叫停时同样检查）、提交归属（每个提交必须含任务 ID 且在 COMMITS 里）、越界/遗留文件、用基线 worktree 重跑 `TEST_CMD` 比对失败、测试改弱审计（告警涉及的文件都要在报告 `TEST_CHANGES` 里说明；没说明按验收失败退回待开始，与歧义等其它失败合并成一条，不另挂待决策）、高风险路径（含 `package.json` / `pyproject.toml` 依赖段变化与 lock 文件；只加 npm script 不算）。**不要信 worker 自报的测试结果。** 指纹不从 worker 能改的文件里取：忘了传时按插件进程内派发时冻结的副本兜底（会在返回里注明），插件中途重启过则拒绝验收，需重新派发。
    全过时它可能**直接归档**（自动验收）：只改了测试（规则 a），或 P2/P3 且备注含 `验收方式：自动`、验收标准来自 backlog（规则 b）。没有自动验收的进「待验证」，note 里会写 `待验证起` 与 `怎么验`（来自报告 `VERIFY`；老报告没有就标「待补」）。
 3. 按返回的 `action` 处理：
 

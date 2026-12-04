@@ -688,11 +688,13 @@ async function testRedGreenAmbiguousFlow() {
       DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '歧义 + 改弱。',
     }),
   })
-  assert.equal(res.status, '待决策', JSON.stringify(res))
+  // T-032：未说明的改弱记验收失败（不再是「测试改动需确认」决策），歧义并进同一份 problems。
+  assert.equal(res.action, 'retry_or_stop', JSON.stringify(res))
+  assert.equal(res.status, '待开始', JSON.stringify(res))
+  assert.ok(res.problems.some(p => /测试改动未说明/.test(p) && /断言净减少/.test(p)), JSON.stringify(res.problems))
+  assert.ok(res.problems.some(p => /先红后绿验收无法判定/.test(p)), JSON.stringify(res.problems))
   data = await store.load()
-  const questions = data.backlog.decisions.map(d => d.question).join(' | ')
-  assert.match(questions, /测试改动需确认/, 'AMBIGUOUS 不能跳过测试改弱门禁')
-  assert.match(questions, /先红后绿无法自动核对/)
+  assert.equal(data.backlog.decisions.filter(d => d.task === 'T-001').length, 0, '改弱 + 歧义不该再挂两张决策单')
   const t = data.backlog.tasks[0]
   assert.match(t.note, /自动失败×1/, 'AMBIGUOUS 必须计入自动失败次数')
   assert.doesNotMatch(t.note, /自动失败×2/)
@@ -745,7 +747,7 @@ async function testRedGreenAmbiguousNoProgress() {
       NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: sha,
       CHANGES: 'src/value.js tests/one.test.mjs tests/two.test.mjs tests/old.test.mjs', TEST_CMD: 'bash tests/run.sh .',
       TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
-      TEST_CHANGES: '—', GATE: '自查，无高风险',
+      TEST_CHANGES: 'tests/old.test.mjs：旧断言依赖已下线的分支', GATE: '自查，无高风险',
       ACCEPTANCE: 'bash tests/run.sh .（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh .',
       DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '首次歧义。',
     }),
@@ -772,7 +774,7 @@ async function testRedGreenAmbiguousNoProgress() {
       NONCE: claim2.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim2.startSha, COMMITS: sha2,
       CHANGES: 'src/value.js tests/one.test.mjs tests/two.test.mjs tests/old.test.mjs', TEST_CMD: 'bash tests/run.sh .',
       TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
-      TEST_CHANGES: '—', GATE: '自查，无高风险',
+      TEST_CHANGES: 'tests/old.test.mjs：旧断言依赖已下线的分支', GATE: '自查，无高风险',
       ACCEPTANCE: 'bash tests/run.sh .（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh .',
       DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '第二次歧义。',
     }),
@@ -783,6 +785,75 @@ async function testRedGreenAmbiguousNoProgress() {
   const after2 = await store2.load()
   assert.match(after2.backlog.tasks[0].note, /自动失败×2/)
   assert.ok(after2.backlog.blockers.some(b => b.task === 'T-001' && /连续验收失败 2 次/.test(b.desc)), JSON.stringify(after2.backlog.blockers))
+  await rm(dir2, { recursive: true, force: true })
+}
+
+/**
+ * T-032：未说明的测试改弱记验收失败，不再单独挂「测试改动需确认」决策；与歧义同时出现时
+ * 合成同一条失败（一张单、只计一次自动失败），problems 里要能看到改弱原因。
+ */
+async function testWeakeningUnexplainedSingleFailure() {
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+
+  // 1) 歧义 + 未说明的改弱：一条失败，零决策单。
+  const dir = await makeAmbiguousBase()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  let data = await store.load()
+  addTasks(data.backlog, [{ title: '歧义 + 改弱未说明', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh .', note: '验收方式：红转绿' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const sha = await applyAmbiguousDelivery(dir)
+  const res = await acceptReport({
+    store, config,
+    reportText: reportBlock({
+      NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: sha,
+      CHANGES: 'src/value.js tests/one.test.mjs tests/two.test.mjs tests/old.test.mjs', TEST_CMD: 'bash tests/run.sh .',
+      TEST_RESULT: '基线 0 passed, 0 failed → 交付后 0 passed, 0 failed；既有失败：—',
+      TEST_CHANGES: '—', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh .（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh .',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '歧义 + 改弱。',
+    }),
+  })
+  assert.equal(res.action, 'retry_or_stop', JSON.stringify(res))
+  assert.equal(res.status, '待开始', JSON.stringify(res))
+  assert.ok(res.problems.some(p => /测试改动未说明/.test(p) && /断言净减少/.test(p)), JSON.stringify(res.problems))
+  assert.ok(res.problems.some(p => /先红后绿验收无法判定/.test(p)), JSON.stringify(res.problems))
+  data = await store.load()
+  assert.equal(data.backlog.decisions.length, 0, '改弱 + 歧义只该记失败，不该再挂决策单')
+  const note = data.backlog.tasks[0].note
+  assert.equal((note.match(/自动失败×/g) || []).length, 1, note)
+  await rm(dir, { recursive: true, force: true })
+
+  // 2) 没有歧义、测试全绿，但改弱没写说明 → 同样记失败（而不是转待决策）。
+  const dir2 = await makeRepo()
+  const store2 = new TaskStore(dir2, { stateDir: '.dsh/tasks' })
+  await store2.init()
+  await writeFile(join(dir2, 'tests/test_old.py'), 'def test_one():\n    assert 1\n\ndef test_two():\n    assert 2\n')
+  await commit(dir2, 'chore: base tests')
+  data = await store2.load()
+  addTasks(data.backlog, [{ title: '改弱未说明', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh tests' }])
+  await store2.saveBacklog(data.backlog)
+  const claim2 = await claimTask({ store: store2, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  await writeFile(join(dir2, 'tests/test_old.py'), 'def test_one():\n    assert 1\n\ndef test_two():\n    pass\n')
+  const sha2 = await commit(dir2, 'test(core): T-001 weaken without explanation')
+  const res2 = await acceptReport({
+    store: store2, config,
+    reportText: reportBlock({
+      NONCE: claim2.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim2.startSha, COMMITS: sha2,
+      CHANGES: 'tests/test_old.py', TEST_CMD: 'bash tests/run.sh tests',
+      TEST_RESULT: '基线 1 passed, 0 failed → 交付后 1 passed, 0 failed；既有失败：—',
+      TEST_CHANGES: '仅新增 1 个用例', GATE: '自查，无高风险',
+      ACCEPTANCE: 'bash tests/run.sh tests（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh tests',
+      DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '改弱未说明。',
+    }),
+  })
+  assert.equal(res2.action, 'retry_or_stop', JSON.stringify(res2))
+  assert.equal(res2.status, '待开始', JSON.stringify(res2))
+  assert.ok(res2.problems.some(p => /测试改动未说明/.test(p) && /断言净减少/.test(p)), JSON.stringify(res2.problems))
+  data = await store2.load()
+  assert.equal(data.backlog.decisions.length, 0, JSON.stringify(data.backlog.decisions))
+  assert.match(data.backlog.tasks[0].note, /自动失败×1/)
   await rm(dir2, { recursive: true, force: true })
 }
 
@@ -2777,6 +2848,7 @@ async function main() {  const tests = [
     ['先红后绿：文件级失败不算归因，既有文件级失败不拖成待决策', testRedGreenFileLevel],
     ['先红后绿：无法归因不跳门禁、计自动失败且只给一次机会', testRedGreenAmbiguousFlow],
     ['先红后绿：歧义计无进展，第二次按 FAIL_NOT_RED 转阻塞（与文档一致）', testRedGreenAmbiguousNoProgress],
+    ['改弱审计：未说明的改动记验收失败，与歧义合成一条（不挂两张单）', testWeakeningUnexplainedSingleFailure],
     ['先红后绿：TEST_CMD 只 overlay 入口脚本，不 overlay 参数里的源码', testRedGreenEntryOnlyOverlay],
     ['先红后绿：参数位带 shebang 的源码也不 overlay（真回归判 PASS，天然会过判 FAIL_NOT_RED）', testRedGreenShebangArgNotOverlay],
     ['先红后绿：文件快照模式同样核对', testRedGreenFileMode],

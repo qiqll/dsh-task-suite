@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- **未说明的测试改弱不再单独挂决策单**：之前「改弱审计有告警 + 报告 `TEST_CHANGES` 没说清」会压一条 warning 再挂一条「测试改动需确认」决策，先红后绿歧义又挂一条 —— 同一件事停在待决策、要人答两次。现在未说明的改弱直接进 `problems` 记验收失败（退回待开始，worker 补说明后重交即可），与歧义等其它失败合并成同一条；`TEST_CHANGES` 逐条说明过的改弱仍只打「⚠ 测试有改动」标记、不默认通过。
 - **歧义路径的计数、状态与文档对齐**：先红后绿判 `RED_GREEN_AMBIGUOUS` 时，备注记「自动失败×N」但 `noprogDelta=0`，`task_loop` 的无进展计数与看门狗看不到这次停摆；第二次歧义转「阻塞」也与 `task-admin` 写的「按 `FAIL_NOT_RED` 处理」对不上。现在首次歧义同时计一次无进展，第二次不再转「待决策」而是按 `FAIL_NOT_RED` 记失败（与其它失败同一计数：累计两次转「阻塞」并登记人工阻塞），`task-admin` / `task-worker` / `task_accept` 描述与实现三处口径一致。
 - **先红后绿 overlay 不再认参数位上的 shebang 脚本**：之前 `TEST_CMD` 里当参数传的文件只要带 shebang / 可执行位就会被当 runner 盖进基线 —— 源码里带 `#!` 的修复被一起盖进去，基线带着修复跑，真回归被判成「基线就绿」（假 `FAIL_NOT_RED`）。现在只认解释器后第一支脚本（`bash run.sh …` 的 `run.sh`），参数位一律不 overlay。
 - **把 `current.json` 降级成旧版形状不再能关掉红转绿门禁**：重启后删掉 `def_v` / `definition` / `definition_hash`、再删备注里的 `验收方式：红转绿`，之前 `definitionDrift` 会按「旧版记录没有指纹」返回 null 静默放过，门禁随备注一起消失。现在 `CLAIM` / `DISPATCH` 行都记同一任务的 `def` 指纹（`CLAIM` 另记 `nonce` / `def_v` / `redgreen`）；缺失指纹的 `current.json` 只要能对上派发记录（连 `nonce` 一起改也不算），就判「记录被降级 = 篡改」，`task_accept` / `halt` / `resume` / `requeue` / P0 插队全部挂「待决策」、不自动验收。没有派发记录的真正旧版 current 仍按兼容口径不做比对，不会误报。连 `run.log` 一起伪造仍属超出本地信任边界的攻击，不在门禁保证范围内。
