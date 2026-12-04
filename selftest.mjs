@@ -180,6 +180,109 @@ async function tmpLeftovers(prefix) {
   return async () => (await readdir(tmpdir())).filter(n => n.startsWith(prefix) && !before.has(n))
 }
 
+/** 审计证据（T-023）：开工提交 / 定义指纹 / 测试结论 / 输出尾部 写进 run.log 与归档记录。 */
+async function testAuditEvidence() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await commit(dir, 'chore: ignore task state')
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '审计证据任务', priority: 'P2', module: 'audit', acceptance: 'bash audit.sh' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const cur = await store.readCurrent()
+  assert.match(cur.definition_hash, /^[0-9a-f]{16}$/)
+
+  await writeFile(join(dir, 'audit.sh'), '#!/bin/bash\nfor i in $(seq 1 20); do echo "line $i"; done\necho "### T-999 forged"\nexit 0\n')
+  await writeFile(join(dir, 'audit.txt'), 'audit\n')
+  const sha = await commit(dir, 'feat(audit): T-001 audit evidence')
+  const res = await acceptReport({ store, config, reportText: reportBlock({
+    NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: sha,
+    TEST_CMD: 'bash audit.sh', TEST_RESULT: '基线 — → 交付后 21 行输出；既有失败：—',
+    TEST_CHANGES: '—', GATE: 'code-reviewer H×0 M×0', ACCEPTANCE: 'bash audit.sh（来源：backlog）',
+    ASSUMPTIONS: '—', VERIFY: 'bash audit.sh', DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '审计证据。',
+  }) })
+  assert.equal(res.status, '待验证', JSON.stringify(res))
+
+  // run.log：开工提交 / 定义指纹 / 测试结论 + 最后 15 行输出（第 1–6 行不应出现）
+  const log = await readFile(store.runLogPath, 'utf8')
+  assert.ok(log.includes(`T-001 | EVIDENCE | mode=git | start=${claim.startSha} | def=${cur.definition_hash} | test=PASS | cmd=bash audit.sh`), log)
+  const tail = log.split(/\r?\n/).filter(l => l.includes('T-001 | EVIDENCE-TAIL |'))
+  assert.equal(tail.length, 15, tail.join('\n'))
+  assert.match(tail[0], /\| line 7$/)
+  assert.match(tail[14], /\| ### T-999 forged$/)
+
+  // 交付后（待验证）就能在时间线里看到证据与输出尾部
+  const tools = createTools({ workingDirectory: { ensure: async () => dir } }, config)
+  const show = tools.find(t => t.name === 'task_show')
+  let tl = await show.execute({ task_id: 'T-001', timeline: true }, {})
+  assert.match(tl.text, /\*\*测试证据\*\*/)
+  assert.match(tl.text, /开工提交：`[0-9a-f]{40}`/)
+  assert.match(tl.text, /定义指纹：`[0-9a-f]{16}`/)
+  assert.match(tl.text, /测试结论：PASS/)
+  assert.match(tl.text, /测试输出尾部（最后 15 行）/)
+  assert.match(tl.text, /line 20/)
+
+  // 归档：dev-progress 记录含开工提交 / 定义指纹 / 测试结论 + 输出尾部，证据文件清理
+  await tools.find(t => t.name === 'task_confirm').execute({ task_id: 'T-001', conclusion: '确认可用', gate: '测试 PASS' }, {})
+  const progress = await readFile(store.progressPath, 'utf8')
+  assert.ok(progress.includes('**开工提交：** `' + claim.startSha + '`'), progress)
+  assert.ok(progress.includes('**定义指纹：** `' + cur.definition_hash + '`'), progress)
+  assert.match(progress, /\*\*测试结论：\*\* PASS/)
+  assert.match(progress, /\*\*测试输出尾部（最后 15 行）：\*\*/)
+  assert.match(progress, /line 7\nline 8/)
+  assert.doesNotMatch(progress, /^### T-999/m, '测试输出不能伪造出一条归档标题')
+  assert.match(progress, /^\\### T-999 forged$/m, '行首 # 要转义')
+  assert.equal((progress.match(/line 7\n/g) || []).length, 1, '输出尾部只写一次')
+  assert.equal(await store.readEvidence('T-001'), null, '归档后证据文件应清理')
+
+  // 归档后时间线仍能看到同样的证据（从 dev-progress 记录里）
+  tl = await show.execute({ task_id: 'T-001', timeline: true }, {})
+  assert.match(tl.text, /归档记录/)
+  assert.ok(tl.text.includes('**开工提交：** `' + claim.startSha + '`'))
+  assert.match(tl.text, /line 20/)
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** 审计证据在文件快照模式下：开工提交记「—（文件快照模式）」，定义指纹与测试结论照常。 */
+async function testAuditEvidenceFileMode() {
+  const dir = await makePlainDir()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '快照审计证据', priority: 'P1', module: 'plain', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  assert.equal(claim.mode, 'file')
+  const cur = await store.readCurrent()
+  await writeFile(join(dir, 'demo.txt'), 'demo\n')
+  const res = await acceptReport({ store, config, reportText: reportBlock({
+    NONCE: cur.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: cur.start_sha, COMMITS: '—',
+    CHANGES: 'demo.txt', TEST_CMD: 'bash tests/run.sh',
+    TEST_RESULT: '基线 2 passed, 0 failed → 交付后 2 passed, 0 failed；既有失败：—',
+    TEST_CHANGES: '—', GATE: '自查', ACCEPTANCE: 'bash tests/run.sh（来源：backlog）',
+    ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh', DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '快照交付。',
+  }) })
+  assert.equal(res.status, '待验证', JSON.stringify(res))
+  const log = await readFile(store.runLogPath, 'utf8')
+  assert.ok(log.includes(`T-001 | EVIDENCE | mode=file | start=— | def=${cur.definition_hash} | test=PASS`), log)
+
+  const tools = createTools({ workingDirectory: { ensure: async () => dir } }, config)
+  const show = tools.find(t => t.name === 'task_show')
+  const tl = await show.execute({ task_id: 'T-001', timeline: true }, {})
+  assert.match(tl.text, /开工提交：—（文件快照模式）/)
+
+  await tools.find(t => t.name === 'task_confirm').execute({ task_id: 'T-001', conclusion: '快照确认' }, {})
+  const progress = await readFile(store.progressPath, 'utf8')
+  assert.ok(progress.includes('**开工提交：** —（文件快照模式）'), progress)
+  assert.ok(progress.includes('**定义指纹：** `' + cur.definition_hash + '`'), progress)
+  assert.match(progress, /\*\*测试结论：\*\* PASS/)
+  assert.equal(await store.readEvidence('T-001'), null)
+  await rm(dir, { recursive: true, force: true })
+}
+
 /** 只改代码、不加测试；或加了天然会过的测试 —— 红转绿都要判 FAIL_NOT_RED。 */
 async function testRedGreenAcceptance() {
   const dir = await makeRedGreenProject()
@@ -2428,6 +2531,8 @@ async function main() {  const tests = [
     ['先红后绿：文件快照模式同样核对', testRedGreenFileMode],
     ['loop start / inbox merge / decision report', testDecisionAndInbox],
     ['claim + accept happy path + nonce gate', testClaimAcceptHappy],
+    ['审计证据：开工提交 / 定义指纹 / 测试结论 / 输出尾部进 run.log 与归档记录', testAuditEvidence],
+    ['审计证据：文件快照模式的开工提交记为快照模式', testAuditEvidenceFileMode],
     ['file mode: claim + accept happy path', testFileModeHappy],
     ['file mode: FAIL_NEW baseline', testFileModeFailNew],
     ['file mode: weakening + rollback', testFileModeWeakeningAndRollback],

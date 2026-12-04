@@ -209,7 +209,7 @@ git 仓库里 `task_init` 会把 `.dsh/tasks/` 加入 `.gitignore`；非 git 目
 | `task_add` | 录入 1..N 条，自动判重/ID/依赖/验收 | `items[]`, `source` |
 | `task_status` | 全局视图与下一步建议 | — |
 | `task_list` | 按状态/优先级/关键词筛选 | `status`, `priority`, `query` |
-| `task_show` | 单任务完整简报 | `task_id` |
+| `task_show` | 单任务完整简报；`timeline=true` 给时间线（事件 / 测试证据与输出尾部 / 归档记录） | `task_id`, `timeline` |
 | `task_pick` | 认领任务；auto 返回 worker_prompt | `mode`(auto/manual), `task_id`, `interrupt` |
 | `task_accept` | 机器验收 worker 报告 | `report`, `rollback` |
 | `task_confirm` | 需求方确认 → 归档 | `task_id`, `conclusion`, `gate` |
@@ -334,5 +334,5 @@ CI 在每次 push、PR 和 `v*` tag 上跑同一套四步，配置见 [`.github/
 
 自测覆盖两种模式：
 
-- git：建池/录入/解析、认领、报告解析、DONE 验收与归档、FAIL_NEW 基线比对、测试改弱、inbox、待决策、循环启停、halt/resume/requeue、派发前脏文件检查；
-- 非 git：快照认领、快照差异归属、DONE 验收、FAIL_NEW 基线、测试改弱、失败回滚。
+- git：建池/录入/解析、认领、报告解析、DONE 验收与归档（含开工提交 / 定义指纹 / 测试结论 / 输出尾部证据）、FAIL_NEW 基线比对、测试改弱、inbox、待决策、循环启停、halt/resume/requeue、派发前脏文件检查；
+- 非 git：快照认领、快照差异归属、DONE 验收（快照模式的审计证据）、FAIL_NEW 基线、测试改弱、失败回滚。

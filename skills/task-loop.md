@@ -84,7 +84,7 @@ worker 在后台跑，你随时能接话。**不要因为需求方说话就自�
 | 「暂停 / 这个做完就停」 | `task_loop action=stop`（会在当前任务做完后生效，因为 tick 在派发前检查 STOP）。 |
 | 「立刻停」 | `interrupt_agent` 停 worker，再 `task_loop action=halt`。提交保留、不回滚；current 记断点。之后需求方说「继续」→ `task_loop action=resume`；说「放回队列」→ `action=requeue`。 |
 | 「进度 / 状态」 | `task_status`；必要时追加最近 8 行 run.log 与待决策清单。 |
-| 「T-0NN 怎么回事 / 卡在哪」 | `task_show task_id=T-0NN timeline=true`：按时间列出该任务的派发、结果、看门狗、决策、打回、提交、失败留存、归档与重开。 |
+| 「T-0NN 怎么回事 / 卡在哪」 | `task_show task_id=T-0NN timeline=true`：按时间列出该任务的派发、结果、看门狗、决策、打回、提交、失败留存、测试证据（开工提交 / 定义指纹 / 测试结论 / 输出尾部）、归档与重开。 |
 | 「继续 / 开始」 | `task_loop action=start`（或恢复后 tick）。 |
 
 worker 运行期间你**只写** inbox 与 auto 状态，不改 backlog / dev-plan、不 commit —— 避免和 worker 的提交交错。

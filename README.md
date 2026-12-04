@@ -210,7 +210,7 @@ At most one task is "in progress" at a time; P0 can interrupt (the old task reco
 | `task_add` | Add 1..N tasks; auto dedupe/ID/deps/acceptance | `items[]`, `source` |
 | `task_status` | Global view and next-step suggestions | — |
 | `task_list` | Filter by status/priority/keyword | `status`, `priority`, `query` |
-| `task_show` | Full brief for one task | `task_id` |
+| `task_show` | Full brief for one task; `timeline=true` adds events, test evidence + output tail, archive record | `task_id`, `timeline` |
 | `task_pick` | Claim a task; auto mode returns a worker_prompt | `mode`(auto/manual), `task_id`, `interrupt` |
 | `task_accept` | Machine-accept a worker report | `report`, `rollback` |
 | `task_confirm` | Requester confirms → archive | `task_id`, `conclusion`, `gate` |
@@ -333,5 +333,5 @@ CI runs the same four steps on every push, pull request, and `v*` tag — see [`
 
 The self-test covers both modes:
 
-- git: init/add/parse, claim, report parsing, DONE acceptance and archiving, FAIL_NEW baseline comparison, test weakening, inbox, decisions, loop start/stop, halt/resume/requeue, pre-dispatch dirty-tree check;
-- non-git: snapshot claim, snapshot diff attribution, DONE acceptance, FAIL_NEW baseline, test weakening, rollback on failure.
+- git: init/add/parse, claim, report parsing, DONE acceptance and archiving (with start-commit / definition-fingerprint / test-verdict / output-tail evidence), FAIL_NEW baseline comparison, test weakening, inbox, decisions, loop start/stop, halt/resume/requeue, pre-dispatch dirty-tree check;
+- non-git: snapshot claim, snapshot diff attribution, DONE acceptance (audit evidence in file mode), FAIL_NEW baseline, test weakening, rollback on failure.
