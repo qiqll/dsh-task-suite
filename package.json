@@ -20,6 +20,7 @@
     "bin/*",
     "lib/*.js",
     "skills/*.md",
+    "skills/reference/*.md",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",

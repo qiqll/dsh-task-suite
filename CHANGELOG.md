@@ -8,6 +8,10 @@
 
 - **`dsh-task --tick-check`：定时心跳的一行判定**：只读检查任务池，输出 `NOOP` 或 `ACT:<原因列表>`（worker 已交付待验收 / 已请求停机或该停机 / inbox 有未合并 / 待验证到期 / 看门狗告警 / worker 硬超时 / 有待派发任务 / 循环未运行），找不到 `.dsh/tasks` 时也输出 `NOOP`，退出码恒为 0。定时提醒的 prompt 可以改成「运行 `dsh-task --tick-check`；`NOOP` 只回一个点，否则加载 skill `task-loop` 继续」，让绝大多数心跳只花几十个 token。纯读、不写任何状态，不依赖插件进程（bin 可独立跑，`-C` 可指定项目目录）。
 
+### Changed
+
+- **`task-loop` skill 拆成主干 + 按需子文档**：主文件从约 17.6KB 降到 8KB 以内，只留调度主干（启动 / tick 派发 / `task_accept` 验收回路 / halt / stop / 停机条件）；断点恢复与重派、硬超时与看门狗（含待验证超时细则）、系统通知与心跳提醒模板分别移到 `skills/reference/loop-recovery.md`、`loop-watchdog.md`、`loop-notify.md`，主文件按「需要时读」链接，命中对应分支才展开。`package.json` 的 `files[]` 与两个 README 同步覆盖新文件；`selftest.mjs` 增加文档结构检查（主文件体积与主干关键词、子文档存在且被引用、打包清单与 README 覆盖）。
+
 ### Fixed
 
 - **`TEST_CMD` 的 `cd` 越出工作区判「不可验证」，不再占先红后绿那唯一一次机会**：monorepo 里用绝对路径 `cd` 很常见，基线重跑没法在开工提交的临时工作区里执行，之前判 `RED_GREEN_AMBIGUOUS` —— 既计一次 `自动失败×N` 与无进展，又消耗「只给一次人工判定」的额度，而这属于工具限制、不是 worker 能修的格式问题。现在判 `UNVERIFIABLE`（不可验证）：交付运行通过时进「待验证」并标 `⚠ 机器无法核对`（不默认通过、不自动验收）；交付运行本身有失败时转「待决策」让人判断是不是既有失败。两种情况都**不计自动失败、不写「先红后绿待决策」**，真正的歧义仍然保有那一次机会。`task-admin` / `task-worker` / `task_accept` 描述同步。

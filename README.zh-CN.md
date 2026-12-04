@@ -201,6 +201,8 @@ git 仓库里 `task_init` 会把 `.dsh/tasks/` 加入 `.gitignore`；非 git 目
 
 同一时刻只允许一个「进行中」；P0 可中断（旧任务记断点）。
 
+调度 skill 拆成主干 + 按需子文档，常用路径尽量短：`skills/task-loop.md` 只留调度主干（启动 / tick 派发 / 验收回路 / halt / stop），不常走的分支放在按需文档里 —— `skills/reference/loop-recovery.md`（断点恢复、`resume` / `requeue` / 重派）、`skills/reference/loop-watchdog.md`（硬超时、看门狗、待验证超时）、`skills/reference/loop-notify.md`（通知、心跳提醒模板、`run.log` 事件）。主文件只给链接，命中分支才展开。
+
 ## 工具
 
 | 工具 | 作用 | 关键参数 |

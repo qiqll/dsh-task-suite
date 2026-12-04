@@ -202,6 +202,8 @@ pending → in progress → awaiting verification → done
 
 At most one task is "in progress" at a time; P0 can interrupt (the old task records a checkpoint).
 
+The scheduler skill is split so the common path stays small: `skills/task-loop.md` keeps only the dispatch trunk (start / tick dispatch / acceptance loop / halt / stop), while the rarely used branches live in on-demand references — `skills/reference/loop-recovery.md` (checkpoint recovery, `resume` / `requeue` / re-dispatch), `skills/reference/loop-watchdog.md` (stale timeout, watchdog, verify-due), and `skills/reference/loop-notify.md` (notifications, heartbeat reminder template, `run.log` events). The main file links to them and loads a branch only when it is hit.
+
 ## Tools
 
 | Tool | Purpose | Key parameters |
