@@ -4,8 +4,8 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert'
 import { access } from 'node:fs/promises'
-import { runProcess, gitText, shellQuote } from './lib/util.js'
-import { STATUS } from './lib/markdown.js'
+import { runProcess, gitText, shellQuote, cell, splitRow } from './lib/util.js'
+import { STATUS, renderBacklog } from './lib/markdown.js'
 import { TaskStore, normalizeConfig } from './lib/store.js'
 import { addTasks, nextTask, claimTask, buildStatusReport, confirmTask, staleMs } from './lib/tasks.js'
 import { acceptReport } from './lib/accept.js'
@@ -3090,6 +3090,139 @@ async function testExternalEdgeCases() {
   await rm(dir, { recursive: true, force: true })
 }
 
+// T-038：表格单元格转义必须幂等（反斜杠不得每写回一轮翻倍），写盘前要有单格 / 体积 / 增长率保护。
+// 背景：T-025 的备注里带 `\|`，旧版 splitRow 不反解 `\\`，十几轮把单行撑到 134MB，task_loop stop 直接报
+// `Invalid string length`。这里用 3~5 个反斜杠复现同一形态（不真的造 134MB），并守住写盘保护。
+async function testBacklogEscapeGuards() {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-ts-escape-'))
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const backlogPath = join(dir, '.dsh/tasks/backlog.md')
+  const sizeOf = async () => (await stat(backlogPath)).size
+  try {
+    const bs = n => '\\'.repeat(n)
+    const notes = [
+      'grep -rn "0 rejections\\|打回 0 次" docs/launch', // 与 134MB 事故同形的 `\|`
+      `x${bs(3)}|打回 0 次`, // 翻倍事故的起点：3 个反斜杠 + 竖线（11 字符）
+      `尾部反斜杠${bs(1)}`, // 结尾反斜杠：写回时最容易多吃 / 少掉一层
+      `a${bs(2)}b 与 p\\|q 与 tab\there`,
+      `${bs(5)}|尾竖线|`, // 连续反斜杠 + 竖线
+    ]
+
+    // 0) util 层：cell() 与 splitRow() 必须严格互逆（写盘 / 读盘成对，谁都不许再多转义一层）。
+    for (const note of notes) {
+      assert.equal(splitRow(`| ${cell(note)} |`)[0], note, `cell/splitRow 往返改变了备注：${JSON.stringify(note)}`)
+    }
+
+    // 1) 转义幂等：含反斜杠与竖线的备注连续写回 5 次，字节数与备注必须一字不差。
+    const backlog = await store.readBacklog()
+    addTasks(backlog, notes.map((note, index) => ({ title: `幂等 ${index}`, priority: 'P2', module: 'escape', acceptance: 'node selftest.mjs', note })))
+    const expected = backlog.tasks.filter(t => /^幂等 /.test(t.title)).map(t => t.note)
+    await store.saveBacklog(backlog)
+    let bytes = await sizeOf()
+    let persisted = (await store.readBacklog()).tasks.filter(t => /^幂等 /.test(t.title)).map(t => t.note)
+    assert.deepEqual(persisted, expected, '首次写回就改变了备注（转义不对称）')
+    for (let round = 1; round <= 5; round++) {
+      const data = await store.readBacklog()
+      assert.deepEqual(data.tasks.filter(t => /^幂等 /.test(t.title)).map(t => t.note), expected, `第 ${round} 轮写回后备注变了`)
+      await store.saveBacklog(data)
+      const next = await sizeOf()
+      assert.equal(next, bytes, `第 ${round} 轮写回后 backlog.md 字节数从 ${bytes} 变成 ${next}（转义不幂等）`)
+      bytes = next
+    }
+
+    // 1b) 缺优先级分节的手写 backlog：第一次写回会补齐分节，之后标题不得每轮再插一遍。
+    const handwritten = `# 手写 backlog\n\n## P1 — 重要\n\n| ID | 任务 | 模块 | 状态 | 依赖 | 备注 |\n|------|------|------|------|------|------|\n| T-001 | 手写 | escape | 待开始 | — | ${cell('带竖线|与反斜杠\\')} |\n`
+    await writeFile(backlogPath, handwritten)
+    await store.saveBacklog(await store.readBacklog())
+    const sectionBytes = await sizeOf()
+    for (let round = 1; round <= 3; round++) {
+      await store.saveBacklog(await store.readBacklog())
+      assert.equal(await sizeOf(), sectionBytes, `缺分节的 backlog 第 ${round} 轮写回后体积变了（分节被重复插入）`)
+    }
+    const written = await readFile(backlogPath, 'utf8')
+    assert.equal((written.match(/^## P0/gm) || []).length, 1, 'P0 分节不得重复插入')
+
+    // 2) 单格超限：70KB 备注拒绝写入，错误里点出任务 ID / 列名，文件原样不动。
+    const preserved = await sizeOf()
+    const tooBig = await store.readBacklog()
+    tooBig.tasks.push({ id: 'T-900', title: '超大备注', module: 'escape', status: '待开始', deps: '—', note: 'A'.repeat(70 * 1024), priority: 'P2' })
+    await assert.rejects(
+      () => store.saveBacklog(tooBig),
+      error => {
+        assert.equal(error.code, 'BACKLOG_CELL_TOO_LARGE', String(error))
+        assert.match(error.message, /T-900/)
+        assert.match(error.message, /备注/)
+        assert.match(error.message, /65536/)
+        return true
+      },
+    )
+    assert.equal(await sizeOf(), preserved, '拒绝写入时 backlog.md 必须原样不动')
+
+    // 3) 文件超限：40 个 55KB 备注（每格都不超单格上限）→ 2.2MB，超过 2MB 上限拒绝写入。
+    const tooLarge = await store.readBacklog()
+    for (let i = 0; i < 40; i++) {
+      tooLarge.tasks.push({ id: `T-8${String(i).padStart(2, '0')}`, title: `巨量 ${i}`, module: 'escape', status: '待开始', deps: '—', note: 'B'.repeat(55 * 1024), priority: 'P2' })
+    }
+    await assert.rejects(
+      () => store.saveBacklog(tooLarge),
+      error => {
+        assert.equal(error.code, 'BACKLOG_TOO_LARGE', String(error))
+        assert.match(error.message, /2\.0 MB/)
+        assert.match(error.message, /T-8\d\d/)
+        return true
+      },
+    )
+
+    // 4) 单次暴涨：先写到 16KB 以上，再一次塞 5×55KB → 超过 10 倍，拒绝并点名最大单元格。
+    const warm = await store.readBacklog()
+    warm.tasks.push({ id: 'T-700', title: '预热', module: 'escape', status: '待开始', deps: '—', note: 'C'.repeat(20 * 1024), priority: 'P2' })
+    await store.saveBacklog(warm)
+    const grownFrom = await sizeOf()
+    assert.ok(grownFrom >= 16 * 1024, `预热后应达到增长检查下限，实际 ${grownFrom}`)
+    const preserved2 = await sizeOf()
+    const growing = await store.readBacklog()
+    for (let i = 0; i < 5; i++) {
+      growing.tasks.push({ id: `T-6${String(i).padStart(2, '0')}`, title: `暴涨 ${i}`, module: 'escape', status: '待开始', deps: '—', note: 'D'.repeat(55 * 1024), priority: 'P2' })
+    }
+    await assert.rejects(
+      () => store.saveBacklog(growing),
+      error => {
+        assert.equal(error.code, 'BACKLOG_GROWING', String(error))
+        assert.match(error.message, /备注/)
+        assert.match(error.message, /T-6\d\d/)
+        return true
+      },
+    )
+    assert.equal(await sizeOf(), preserved2, '增长被拒时 backlog.md 必须原样不动')
+
+    // 5) 已经撑大的 backlog：task_status / task_loop stop 不得抛异常（写回仍被拒绝，但不能崩）。
+    const bloated = await store.readBacklog()
+    bloated.tasks.push({ id: 'T-500', title: '撑大文件', module: 'escape', status: '待验证', deps: '—', note: 'E'.repeat(3 * 1024 * 1024), priority: 'P2' })
+    await writeFile(backlogPath, renderBacklog(bloated))
+    const big = await store.readBacklog()
+    assert.ok(big.oversized, '超过阈值的 backlog 应标记 oversized')
+    const data = await store.load()
+    const statusText = buildStatusReport({ ...data, current: null, session: null }, { verifyRows: describeVerifyRows(data.backlog) })
+    assert.match(statusText, /backlog 体积/, 'task_status 应提示体积超限')
+    const stopped = await stopLoop({ store, reason: 'selftest' })
+    assert.ok(Array.isArray(stopped.logTail) && stopped.logTail.length > 0, 'task_loop stop 应正常收尾（不得抛 Invalid string length）')
+    const bloatedSize = await sizeOf()
+    await assert.rejects(
+      () => store.saveBacklog(big),
+      error => {
+        // 3MB 备注先被渲染前的单格快速拦截（BACKLOG_CELL_TOO_LARGE）；两种情况都必须拒绝且不写盘。
+        assert.ok(['BACKLOG_TOO_LARGE', 'BACKLOG_CELL_TOO_LARGE'].includes(error.code), String(error))
+        assert.match(error.message, /backlog 写入被拒/)
+        return true
+      },
+    )
+    assert.equal(await sizeOf(), bloatedSize, '超大 backlog 的写回应被拒绝，文件不动')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
 // T-036：task-loop skill 拆成主干 + 按需子文档后，守住体积、主干与引用一致性。
 async function testSkillDocs() {
   const root = fileURLToPath(new URL('.', import.meta.url))
@@ -3206,6 +3339,7 @@ async function main() {  const tests = [
     ['硬超时与看门狗自动停：taskStaleMinutes / watchdogAutoStopMin', testStaleAndAutoStop],
     ['外部验证：录入即 hold、指纹冻结、交付带标记不自动验收', testExternalVerification],
     ['任务定义冻结加固：防篡改 current / 规则 b 字段 / 伪造前导子句 / 反斜杠往返 / halt 恢复 / 删行重建', testDefinitionHardening],
+    ['backlog 转义幂等：反斜杠 / 竖线备注连写 5 轮不涨；超单格 / 超体积 / 单次暴涨拒绝写入并点名任务；超大文件下 status / stop 不抛异常', testBacklogEscapeGuards],
     ['skill 文档：主文件 ≤8KB 且含主干，子文档按需引用、打包清单与 README 覆盖', testSkillDocs],
   ]
   for (const [name, fn] of tests) {

@@ -17,7 +17,7 @@ import { buildStatusReport, confirmTask, addTasks, addDecision } from '../lib/ta
 import { routeDecision } from '../lib/decide.js'
 import { verifyState, timeoutDaysOf } from '../lib/verifyflow.js'
 import { RESUME_DEFAULT_PASS_RE } from '../lib/tasks.js'
-import { parseBacklog, renderBacklog, STATUS } from '../lib/markdown.js'
+import { parseBacklog, STATUS } from '../lib/markdown.js'
 import { tickCheck, TICK_NOOP, loopRunning } from '../lib/tickcheck.js'
 import { exists, isDir, readText, runProcess, cell } from '../lib/util.js'
 
@@ -108,7 +108,8 @@ async function writeAtomic(path, text) {
 
 class CliStore extends TaskStore {
   async saveBacklog(parsed) {
-    const text = renderBacklog(parsed)
+    // 与 TaskStore.saveBacklog 同一套写盘校验（单元格 / 体积 / 增长率 / 回读），只是落盘更原子。
+    const text = await this.renderBacklogForSave(parsed)
     await writeAtomic(this.backlogPath, text)
     return text
   }

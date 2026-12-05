@@ -7,6 +7,7 @@
 ### Added
 
 - **`dsh-task --tick-check`：定时心跳的一行判定**：只读检查任务池，输出 `NOOP` 或 `ACT:<原因列表>`（worker 已交付待验收 / 已请求停机或该停机 / inbox 有未合并 / 待验证到期 / 看门狗告警 / worker 硬超时 / 有待派发任务 / 循环未运行），找不到 `.dsh/tasks` 时也输出 `NOOP`，退出码恒为 0。定时提醒的 prompt 可以改成「运行 `dsh-task --tick-check`；`NOOP` 只回一个点，否则加载 skill `task-loop` 继续」，让绝大多数心跳只花几十个 token。纯读、不写任何状态，不依赖插件进程（bin 可独立跑，`-C` 可指定项目目录）。
+- **backlog 写盘保护**：`saveBacklog`（含 `bin/dsh-task` 的原子写）落盘前先审计渲染结果 —— 单格 > 64KB、单文件 > 2MB、单次写回涨幅 > 10 倍（旧文件 ≥ 16KB 才判断，避免批量录入误报）直接拒绝，错误信息点出任务 ID / 列名 / 字符数与旧→新体积（`BACKLOG_CELL_TOO_LARGE` / `BACKLOG_TOO_LARGE` / `BACKLOG_GROWING`）；写出去再回读比对，字段对不上按 `BACKLOG_ESCAPE_DRIFT` / `BACKLOG_NOT_CANONICAL` 拒绝。任何一项不过 `backlog.md` 原样不动，不再静默写盘；阈值与检查函数放在 `lib/markdown.js`（`BACKLOG_LIMITS` / `auditBacklogText`）便于单测。`readBacklog` 带上 `bytes` / `oversized`，`task_status` 在文件已超 2MB 时给出体积告警。
 
 ### Changed
 
@@ -14,6 +15,7 @@
 
 ### Fixed
 
+- **表格单元格转义幂等（T-025 的 134MB 单行）**：备注里带 `\|` 或连续反斜杠时，旧版 `splitRow` 只反解 `\|`、不反解 `\\`，`cell()` 每写回一轮就把反斜杠翻一倍，十几轮把 `.dsh/tasks/backlog.md` 撑成 134MB 单行（`2^27` 量级），`task_loop action=stop` 直接报 `Invalid string length`。现在 `cell()` 与 `splitRow()` 严格互逆（`\\` ↔ `\`、`\|` ↔ `|`，其他反斜杠原样保留），并加回归用例：把含反斜杠与竖线的备注（`grep …\|…`、3~5 个连续反斜杠、结尾反斜杠）连续写回 5 次，断言 `backlog.md` 字节数与备注一字不差；写盘保护再兜一层，转义一旦不对称会被回读比对拦住而不是悄悄写坏。同一用例覆盖已膨胀的 backlog 下 `task_status` / `task_loop stop` 不抛异常。
 - **`test at 文件:行`（无列号）也能归因**：先红后绿解析 node --test 风格输出时要求 `文件:行:列`，只给行号的 runner 拿不到上下文文件，失败退回裸用例名规则 —— 本次改了两个以上测试文件就判「格式对不上」转待决策。现在列号可选（`test at tests/x.test.mjs:12` 与 `:12:5` 都认；路径非贪婪切分，`a.test.mjs:12:5` 不会被吃成 `a.test.mjs:12`）。`selftest.mjs` 里 1c 的过时注释同步改成实际路径（新 runner 会被 overlay，`FAIL_UNPARSED` 来自 import 错误），断言收紧到「导入 / 收集」。
 - **`TEST_CMD` 的 `cd` 越出工作区判「不可验证」，不再占先红后绿那唯一一次机会**：monorepo 里用绝对路径 `cd` 很常见，基线重跑没法在开工提交的临时工作区里执行，之前判 `RED_GREEN_AMBIGUOUS` —— 既计一次 `自动失败×N` 与无进展，又消耗「只给一次人工判定」的额度，而这属于工具限制、不是 worker 能修的格式问题。现在判 `UNVERIFIABLE`（不可验证）：交付运行通过时进「待验证」并标 `⚠ 机器无法核对`（不默认通过、不自动验收）；交付运行本身有失败时转「待决策」让人判断是不是既有失败。两种情况都**不计自动失败、不写「先红后绿待决策」**，真正的歧义仍然保有那一次机会。`task-admin` / `task-worker` / `task_accept` 描述同步。
 
