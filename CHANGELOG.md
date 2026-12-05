@@ -6,6 +6,7 @@
 
 ### Added
 
+- **上下文丢失 / 刚压缩后的低成本再定向**：系统提示里的 task-suite 段每轮重发，新增一行「上下文丢失或压缩后先 `task_status`」；`task_status` 在自动循环运行中额外输出「恢复锚点」——当前任务 / phase / nonce / 已交付数，并以「按文件恢复，继续 tick」指明以 `auto/current.json`、`session.json`、`run.log` 为唯一依据，不凭压缩前的记忆重述。纯提示与只读输出，不改状态机。
 - **`dsh-task --tick-check`：定时心跳的一行判定**：只读检查任务池，输出 `NOOP` 或 `ACT:<原因列表>`（worker 已交付待验收 / 已请求停机或该停机 / inbox 有未合并 / 待验证到期 / 看门狗告警 / worker 硬超时 / 有待派发任务 / 循环未运行），找不到 `.dsh/tasks` 时也输出 `NOOP`，退出码恒为 0。定时提醒的 prompt 可以改成「运行 `dsh-task --tick-check`；`NOOP` 只回一个点，否则加载 skill `task-loop` 继续」，让绝大多数心跳只花几十个 token。纯读、不写任何状态，不依赖插件进程（bin 可独立跑，`-C` 可指定项目目录）。
 - **backlog 写盘保护**：`saveBacklog`（含 `bin/dsh-task` 的原子写）落盘前先审计渲染结果 —— 单格 > 64KB、单文件 > 2MB、单次写回涨幅 > 10 倍（旧文件 ≥ 16KB 才判断，避免批量录入误报）直接拒绝，错误信息点出任务 ID / 列名 / 字符数与旧→新体积（`BACKLOG_CELL_TOO_LARGE` / `BACKLOG_TOO_LARGE` / `BACKLOG_GROWING`）；写出去再回读比对，字段对不上按 `BACKLOG_ESCAPE_DRIFT` / `BACKLOG_NOT_CANONICAL` 拒绝。任何一项不过 `backlog.md` 原样不动，不再静默写盘；阈值与检查函数放在 `lib/markdown.js`（`BACKLOG_LIMITS` / `auditBacklogText`）便于单测。`readBacklog` 带上 `bytes` / `oversized`，`task_status` 在文件已超 2MB 时给出体积告警。
 

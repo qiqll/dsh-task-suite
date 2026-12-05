@@ -28,7 +28,7 @@ const SKILL_DESCRIPTORS = [
   },
 ]
 
-const PROMPT_SECTION = `## 任务系统（Task Suite）
+export const PROMPT_SECTION = `## 任务系统（Task Suite）
 
 本工作区可维护 \`.dsh/tasks/\` 任务池（backlog / dev-plan / dev-progress / inbox / auto）。工具：\`task_init\` \`task_add\` \`task_status\` \`task_list\` \`task_show\` \`task_pick\` \`task_accept\` \`task_confirm\` \`task_reject\` \`task_answer\` \`task_inbox\` \`task_merge\` \`task_verify\` \`task_audit\` \`task_loop\`。
 
@@ -36,6 +36,7 @@ const PROMPT_SECTION = `## 任务系统（Task Suite）
 - 需求方说「自动跑 / 挂机 / 连续消化 / 继续」 → 加载 skill \`task-loop\`，主会话只调度，用 \`subagent\` 派后台 worker。
 - 手动一单一单做 / 确认或打回 → 加载 skill \`task-admin\`。
 - 问「进度 / 还有什么没做」 → \`task_status\`。
+- 上下文丢失或压缩后先 \`task_status\`：循环运行中它带当前任务 / phase / nonce / 已交付数与恢复指令，按 \`.dsh/tasks/auto/\` 的 current / session / run.log 恢复，不要凭记忆重述。
 - 不要把任务池运行状态当业务代码提交：\`.dsh/tasks/auto/\` 与 inbox 是运行时状态（\`task_init\` 会加入 .gitignore）。
 - 待办池空了就报空，**不要自己发明需求**；「待验证」的关闭方式（需求方确认 / 自动验收 / 超时默认通过）都记在 dev-progress.md，打回已归档任务会重开。`
 

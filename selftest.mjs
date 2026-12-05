@@ -7,6 +7,7 @@ import { access } from 'node:fs/promises'
 import { runProcess, gitText, shellQuote, cell, splitRow } from './lib/util.js'
 import { STATUS, renderBacklog } from './lib/markdown.js'
 import { TaskStore, normalizeConfig } from './lib/store.js'
+import { PROMPT_SECTION } from './index.js'
 import { addTasks, nextTask, claimTask, buildStatusReport, confirmTask, staleMs } from './lib/tasks.js'
 import { acceptReport } from './lib/accept.js'
 import { verifyTests, checkTestWeakening, parseFailures } from './lib/verify.js'
@@ -3282,6 +3283,58 @@ async function testSkillDocs() {
   }
 }
 
+/** T-037：上下文丢失 / 刚压缩后的低成本再定向（系统提示词一行 + task_status 恢复锚点）。 */
+async function testContextRecoveryAnchor() {
+  // 1) 系统提示段每轮重发，压缩后仍能提醒先 task_status，并指向文件。
+  assert.match(PROMPT_SECTION, /上下文丢失/)
+  assert.match(PROMPT_SECTION, /压缩后先\s*`?task_status/)
+  assert.match(PROMPT_SECTION, /\.dsh\/tasks\/auto\//)
+
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  let data = await store.load()
+  addTasks(data.backlog, [{ title: '再定向用例', priority: 'P2', module: 'core', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+
+  const tools = createTools({ workingDirectory: { ensure: async () => dir } }, config)
+  const statusOf = () => tools.find(t => t.name === 'task_status').execute({}, {})
+
+  // 循环未运行：不冒充恢复锚点（单步 pick 的进行中任务由原「进行中」行覆盖）。
+  let status = await statusOf()
+  assert.doesNotMatch(status.text, /\*\*恢复锚点\*\*/)
+
+  // 循环运行中 + 有 current：当前任务 / phase / nonce / 已交付数 + 恢复指令。
+  await startLoop({ store, config, max: 7, hours: 8 })
+  data = await store.load()
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'auto', dirtyPaths: [] })
+  status = await statusOf()
+  assert.match(status.text, /恢复锚点/)
+  assert.ok(status.text.includes(claim.current.task), status.text)
+  assert.match(status.text, /phase=running/)
+  assert.ok(status.text.includes(claim.nonce), status.text)
+  assert.match(status.text, /已交付 0 \/ max 7/)
+  assert.match(status.text, /按文件恢复，继续 tick/)
+  assert.match(status.text, /current\.json/)
+  assert.equal(status.data.current.task, claim.current.task)
+
+  // 循环运行中但两轮之间没有 current：仍给锚点与 session 进度，不假装有任务。
+  await store.clearCurrent()
+  status = await statusOf()
+  assert.match(status.text, /恢复锚点/)
+  assert.match(status.text, /当前任务 无（等 tick 派发下一个）/)
+  assert.match(status.text, /已交付 0 \/ max 7/)
+  assert.match(status.text, /按文件恢复，继续 tick/)
+
+  // 只读：两次 task_status 不产生 current / session 之外的写入（状态机不变）。
+  const before = await store.readSession()
+  await statusOf()
+  assert.deepEqual(await store.readSession(), before)
+  assert.equal(await store.readCurrent(), null)
+  await rm(dir, { recursive: true, force: true })
+}
+
 async function main() {  const tests = [
     ['backlog store + add + parse', testBacklogStore],
     ['verify tests + weakening audit', testVerifyAndWeakening],
@@ -3340,6 +3393,7 @@ async function main() {  const tests = [
     ['外部验证：录入即 hold、指纹冻结、交付带标记不自动验收', testExternalVerification],
     ['任务定义冻结加固：防篡改 current / 规则 b 字段 / 伪造前导子句 / 反斜杠往返 / halt 恢复 / 删行重建', testDefinitionHardening],
     ['backlog 转义幂等：反斜杠 / 竖线备注连写 5 轮不涨；超单格 / 超体积 / 单次暴涨拒绝写入并点名任务；超大文件下 status / stop 不抛异常', testBacklogEscapeGuards],
+    ['上下文丢失再定向：系统提示一行指引 + task_status 恢复锚点（任务 / phase / nonce / 已交付数）', testContextRecoveryAnchor],
     ['skill 文档：主文件 ≤8KB 且含主干，子文档按需引用、打包清单与 README 覆盖', testSkillDocs],
   ]
   for (const [name, fn] of tests) {
