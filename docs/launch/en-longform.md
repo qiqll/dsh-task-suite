@@ -82,7 +82,7 @@ That is what "letting go" means here: not trusting the model, but trusting four 
 
 ### Status
 
-- `1.2.1`, MIT
+- `1.2.5`, MIT
 - The plugin's own development runs on this same pipeline.
 - Just released, **1 star**, no users to brag about
 - Listed in the DSH Go market and on awesome-dsh-plugin
@@ -114,7 +114,7 @@ Feedback via issues, please: the templates ask for the DSH version and the plugi
 
 ## 事实核对
 
-- [ ] 版本 `1.2.1`、MIT
+- [ ] 版本 `1.2.5`、MIT
 - [ ] 1 star，没有编造用户量
 - [ ] 四道关顺序：nonce → ownership → baseline re-run → weakened-test audit
 - [ ] 完成态是 "to verify"，不是 "done/shipped"

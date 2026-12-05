@@ -2,7 +2,9 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
-## Unreleased
+## 1.2.5 — 2026-12-05
+
+这一版把「上下文」当一等公民：心跳不再需要整篇加载 skill（`--tick-check` 一行判定）、`task-loop` 主文件砍到一半（恢复 / 看门狗 / 通知模板按需展开）、压缩后系统提示与 `task_status` 都能把现场拉回来。顺手修了一个潜伏很久的数据损坏 —— 备注里的反斜杠每写回一轮就翻一倍，十几轮把 `backlog.md` 撑成 134MB 单行，`task_loop stop` 直接报 `Invalid string length`。
 
 ### Added
 
