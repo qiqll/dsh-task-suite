@@ -11,7 +11,7 @@ import { PROMPT_SECTION } from './index.js'
 import { addTasks, nextTask, claimTask, buildStatusReport, confirmTask, staleMs } from './lib/tasks.js'
 import { acceptReport } from './lib/accept.js'
 import { verifyTests, checkTestWeakening, parseFailures } from './lib/verify.js'
-import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog, watchdogThresholds, watchdogAdvisory } from './lib/loop.js'
+import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog, watchdogThresholds, watchdogAdvisory, timeoutSummary } from './lib/loop.js'
 import { tickCheck } from './lib/tickcheck.js'
 import { currentWork } from './lib/tasks.js'
 import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState } from './lib/verifyflow.js'
@@ -1549,6 +1549,65 @@ async function testFlakyAcceptNotAFailure() {
   assert.equal(after.backlog.decisions.length, 0, 'flaky 不该挂待决策')
   assert.equal((await store.readSession()).noprog, 0, 'flaky 不进 noprog')
   assert.ok(res.warnings.some(w => /flaky/.test(w)), JSON.stringify(res.warnings))
+  await rm(dir, { recursive: true, force: true })
+  await rm(tmp, { recursive: true, force: true })
+}
+
+/**
+ * T-040 打回补强：FLAKY 的交付运行本身是红的，不能只打告警 —— 进「待验证」时必须带
+ * `⚠ flaky 测试` hold（与「机器无法核对」同级），`timeoutDays` 到期不默认通过。
+ */
+async function testFlakyHoldNoDefaultPass() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await commit(dir, 'chore: ignore task state')
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  await startLoop({ store, config: { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3 }, max: 5, hours: 8 })
+  let data = await store.load()
+  addTasks(data.backlog, [{ title: 'flaky 交付需人工确认', priority: 'P2', module: 'accept', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const tmp = await mkdtemp(join(tmpdir(), 'dsh-ts-flaky-'))
+  const delivery = join(tmp, 'delivery')
+  await setRunner(dir, delivery, `if [ "$n" -eq 1 ]; then ${FLAKY_FAIL}; fi\necho "1 passed"\nexit 0`, 'fix(core): T-001 flaky runner')
+  const sha = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  const res = await acceptReport({ store, config, reportText: reportBlock({
+    NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: sha,
+    TEST_CMD: 'bash tests/run.sh',
+    TEST_RESULT: '基线 1 passed, 0 failed → 交付后 1 failed（重跑 2 次后 1 次红、2 次绿）',
+    TEST_CHANGES: '修改测试脚本', GATE: 'code-reviewer H×0 M×0；security-analyst 未涉及',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh',
+    DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '交付了 flaky 的测试脚本。',
+  }) })
+  assert.equal(res.test.verdict, 'FLAKY', JSON.stringify(res.test))
+  assert.equal(res.status, '待验证', JSON.stringify(res))
+  // 调用方要能一眼看出「flaky → 需人工确认」：不是 auto_accept，返回里带 hold / flaky 与明确文案。
+  assert.equal(res.action, 'await_user', JSON.stringify(res))
+  assert.equal(res.hold, true, JSON.stringify(res))
+  assert.deepEqual(res.flaky, [FLAKY_CASE])
+  assert.match(res.text, /flaky/, res.text)
+  assert.match(res.text, /不默认通过/, res.text)
+  assert.match(res.text, /人工确认/, res.text)
+  data = await store.load()
+  const task = data.backlog.tasks.find(t => t.id === 'T-001')
+  assert.match(task.note, /⚠ flaky 测试/, task.note)
+  assert.doesNotMatch(task.note, /自动失败×/, task.note)
+  const st = verifyState(task, { timeoutDays: 7 })
+  assert.equal(st.hold, true, 'flaky 必须不默认通过')
+  assert.equal(st.closable, false, 'flaky 不能进到期关闭的候选')
+  assert.ok(describeVerifyRows(data.backlog).some(r => r.includes('flaky')), describeVerifyRows(data.backlog).join('\n'))
+  // 挂满 7 天 + 预告满 24 小时：hold 住不归档，只在 held 里列出。
+  task.note = task.note.replace(/待验证起：\d{4}-\d{2}-\d{2}/, `待验证起：${daysAgo(20)}`)
+  task.note = `${task.note}；超时预告：${daysAgo(1)} 00:00`
+  await store.saveBacklog(data.backlog)
+  const later = await checkVerifyTimeout({ store, nowMs: Date.now() + 25 * 3600 * 1000 })
+  assert.ok(later.held.some(h => h.task === 'T-001'), JSON.stringify(later))
+  assert.deepEqual(later.closed, [], 'flaky 不能到期默认通过')
+  assert.deepEqual(later.decisions, [])
+  data = await store.load()
+  assert.ok(data.backlog.tasks.some(t => t.id === 'T-001' && t.status === '待验证'), 'flaky 任务必须还留在待验证')
+  assert.match(timeoutSummary(later), /flaky/, timeoutSummary(later))
   await rm(dir, { recursive: true, force: true })
   await rm(tmp, { recursive: true, force: true })
 }
@@ -3565,6 +3624,7 @@ async function main() {  const tests = [
     ['flaky 探针：flakyProbe=0 退化为单次比对，一次都不重跑', testFlakyProbeDisabled],
     ['flaky 探针：重跑超时 / 解析不出失败用例 → FAIL_TIMEOUT / FAIL_UNPARSED，不无限重试', testFlakyProbeBounded],
     ['flaky 探针：验收流不计自动失败、不进 noprog，备注列出用例名', testFlakyAcceptNotAFailure],
+    ['flaky 探针：FLAKY 进待验证带 hold 标记，timeoutDays 到期不默认通过', testFlakyHoldNoDefaultPass],
     ['先红后绿：天然会过的测试判 FAIL_NOT_RED，真回归测试 PASS', testRedGreenAcceptance],
     ['先红后绿：导入 / 收集 / 退化命令一律不放行，临时工作区清理', testRedGreenUncertain],
     ['先红后绿：验收流里拒掉天然会过的测试，换真测试后进待验证', testRedGreenAcceptFlow],

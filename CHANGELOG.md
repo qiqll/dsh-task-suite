@@ -6,7 +6,7 @@
 
 ### Fixed
 
-- **flaky 测试不再算任务失败**：基线比对只跑一次时，不稳定测试（在开工提交上恰好通过、交付后恰好失败）会被判 `FAIL_NEW` 并计一次 `自动失败×N`，两次转「阻塞」—— 一个跟任务无关的抖动就能卡住做对了的任务。现在判出新失败后，交付命令与基线命令各重跑 `flakyProbe` 次（新增配置，默认 2，`0` 关闭；基线在同一个 worktree 内重跑、不重建，重跑带 `PYTHONDONTWRITEBYTECODE=1` 等环境变量、不写工作区），逐用例归类：交付侧不是每次都红、或基线侧出现过红 → `FLAKY`（`failures` 为空、用例名进 `flaky`；部分抖动时 `FAIL_NEW` 只留稳定用例），`FLAKY` **不计自动失败、不涨 `noprog`**，只在告警与备注里列出；两边都稳定仍按 `FAIL_NEW`。重跑本身超时 → `FAIL_TIMEOUT`，重跑失败却解析不出用例 → `FAIL_UNPARSED`，都不会无限重试。两个 README 的配置表与验收说明、`skills/task-admin.md`、`task_accept` 描述同步。
+- **flaky 测试不再算任务失败**：基线比对只跑一次时，不稳定测试（在开工提交上恰好通过、交付后恰好失败）会被判 `FAIL_NEW` 并计一次 `自动失败×N`，两次转「阻塞」—— 一个跟任务无关的抖动就能卡住做对了的任务。现在判出新失败后，交付命令与基线命令各重跑 `flakyProbe` 次（新增配置，默认 2，`0` 关闭；基线在同一个 worktree 内重跑、不重建，重跑带 `PYTHONDONTWRITEBYTECODE=1` 等环境变量、不写工作区），逐用例归类：交付侧不是每次都红、或基线侧出现过红 → `FLAKY`（`failures` 为空、用例名进 `flaky`；部分抖动时 `FAIL_NEW` 只留稳定用例），`FLAKY` **不计自动失败、不涨 `noprog`**；但交付运行本身是红的，所以进「待验证」时标 `⚠ flaky 测试` hold —— `HOLD_RE` 认它，**到期不会默认通过**，必须人工确认后 `task_confirm`（`task_accept` 返回 `hold=true` 与 `flaky`，文本点明不默认通过）；两边都稳定仍按 `FAIL_NEW`。重跑本身超时 → `FAIL_TIMEOUT`，重跑失败却解析不出用例 → `FAIL_UNPARSED`，都不会无限重试。两个 README 的配置表与验收说明、`skills/task-admin.md`、`skills/task-loop.md`、`skills/reference/loop-watchdog.md`、`task_accept` 描述同步。
 
 ## 1.2.5 — 2026-12-05
 

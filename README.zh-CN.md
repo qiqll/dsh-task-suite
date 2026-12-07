@@ -282,7 +282,7 @@ BRIEF:
 - **提交归属**（git）：`git log START_SHA..HEAD` 里每个 commit 的 message 必须含任务 ID；出现别人的 commit → 停下，不自动处理。
 - **改动归属**（文件）：与开工快照比对，新增/修改/删除都列出；报告 `CHANGES` 与实际不符会告警。
 - **基线比对**：当前测试失败时，在 `git worktree` 的 START_SHA（git）或快照副本（文件）上重跑同一命令，只有「基线也失败」的用例才算既有失败；新失败 → 打回。
-- **flaky 重跑**：判出新失败后，交付与基线各重跑 `flakyProbe` 次（默认 2，`0` 关闭；基线在同一个 worktree 里跑、不重建）。交付侧不是每次都红、或基线侧出现过红的用例标 `FLAKY`：`failures` 为空、用例名进 `flaky`，**不计自动失败、不涨 noprog**，只在备注里列出；两边都稳定才算 `FAIL_NEW`。重跑超时 → `FAIL_TIMEOUT`，重跑失败却解析不出用例 → `FAIL_UNPARSED`，都不会无限重试。
+- **flaky 重跑**：判出新失败后，交付与基线各重跑 `flakyProbe` 次（默认 2，`0` 关闭；基线在同一个 worktree 里跑、不重建）。交付侧不是每次都红、或基线侧出现过红的用例标 `FLAKY`：`failures` 为空、用例名进 `flaky`，**不计自动失败、不涨 noprog**；两边都稳定才算 `FAIL_NEW`。但交付运行本身是红的，所以 `FLAKY` 进「待验证」时会标 `⚠ flaky 测试` hold：**到期不会默认通过**，需人工确认后 `task_confirm`。重跑超时 → `FAIL_TIMEOUT`，重跑失败却解析不出用例 → `FAIL_UNPARSED`，都不会无限重试。
 - **测试范围**：`TEST_CMD` 必须是单条命令，禁止 `; | & $( > <` 与
   `-k/--deselect/--ignore/--lf/--collect-only/--passWithNoTests`；
   改动/删除的测试文件必须落在命令路径参数覆盖范围内。
