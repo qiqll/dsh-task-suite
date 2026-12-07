@@ -1331,6 +1331,221 @@ async function testVerifyAndWeakening() {
   await rm(dir, { recursive: true, force: true })
 }
 
+/** 带调用计数的 tests/run.sh：计数文件放在仓库外，用于断言重跑次数且不污染工作区。 */
+function countedRunner(counter, body) {
+  return `#!/bin/bash\nn=$(cat ${shellQuote(counter)} 2>/dev/null || echo 0)\nn=$((n+1))\necho "$n" > ${shellQuote(counter)}\n${body}\n`
+}
+
+async function setRunner(dir, counter, body, message) {
+  await writeFile(join(dir, 'tests/run.sh'), countedRunner(counter, body))
+  await chmod(join(dir, 'tests/run.sh'), 0o755)
+  await commit(dir, message)
+}
+
+async function runnerCount(file) {
+  return Number((await readFile(file, 'utf8')).trim())
+}
+
+const FLAKY_CASE = 'tests/flaky.test.js::flaky_case'
+const FLAKY_FAIL = `echo "FAILED ${FLAKY_CASE}"\nexit 1`
+
+/**
+ * T-040 flaky 探针：交付版本 ±1 次失败、基线全绿 → FLAKY（failures 为空、flaky 列出用例），
+ * 且交付 / 基线各重跑 flakyProbe 次、重跑不改工作区、基线临时工作区清理干净。
+ */
+async function testFlakyProbeClassifies() {
+  const leftover = await tmpLeftovers('dsh-ts-base-')
+  const dir = await makeRepo()
+  const tmp = await mkdtemp(join(tmpdir(), 'dsh-ts-flaky-'))
+  const delivery = join(tmp, 'delivery')
+  const baseline = join(tmp, 'baseline')
+  const envLog = join(tmp, 'env')
+  // 开工提交（基线）稳定绿，并记录基线跑了几次。
+  await setRunner(dir, baseline, 'echo "1 passed"\nexit 0', 'test: stable baseline runner')
+  const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  // 交付版本第 1 次红、之后都绿（±1 次失败）；每次运行顺带记下 BASE_ENV 里的 PYTHONDONTWRITEBYTECODE。
+  await setRunner(dir, delivery, `echo "PYTHONDONTWRITEBYTECODE=\${PYTHONDONTWRITEBYTECODE:-unset}" >> ${shellQuote(envLog)}\nif [ "$n" -eq 1 ]; then ${FLAKY_FAIL}; fi\necho "1 passed"\nexit 0`, 'feat(core): T-001 flaky-by-one runner')
+  const res = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh', timeoutSec: 60 })
+  assert.equal(res.verdict, 'FLAKY', JSON.stringify(res))
+  assert.deepEqual(res.failures, [])
+  assert.deepEqual(res.flaky, [FLAKY_CASE])
+  // flakyProbe 默认 2：交付 1 + 2 次；基线 1 + 2 次（基线在同一个 worktree 里重跑，不重建）。
+  assert.equal(await runnerCount(delivery), 3, '交付应跑 1 + flakyProbe 次')
+  assert.equal(await runnerCount(baseline), 3, '基线应跑 1 + flakyProbe 次')
+  // 重跑带 BASE_ENV（PYTHONDONTWRITEBYTECODE=1），首轮保持原环境。
+  const envs = (await readFile(envLog, 'utf8')).trim().split('\n')
+  assert.deepEqual(envs.slice(1), ['PYTHONDONTWRITEBYTECODE=1', 'PYTHONDONTWRITEBYTECODE=1'], '重跑必须用 BASE_ENV')
+  // 重跑不修改工作区：计数写在仓库外，git status 必须干净。
+  assert.equal((await gitText(dir, ['status', '--porcelain'])).trim(), '', '重跑不得修改工作区')
+  assert.deepEqual(await leftover(), [], '基线临时工作区必须清理干净')
+  await rm(dir, { recursive: true, force: true })
+  await rm(tmp, { recursive: true, force: true })
+}
+
+/**
+ * T-040 稳定语义不变：两边都稳定失败 / 交付稳定失败 + 基线绿 / 交付全绿 仍按原 verdict；
+ * 部分 flaky 时 verdict 仍是 FAIL_NEW，failures 只留稳定用例、flaky 单独列出。
+ */
+async function testFlakyProbeStable() {
+  // a) 同一用例在交付与基线上都稳定失败 → PASS_PREEXISTING；fresh 为空时一次都不多跑。
+  {
+    const dir = await makeRepo()
+    const tmp = await mkdtemp(join(tmpdir(), 'dsh-ts-flaky-'))
+    const delivery = join(tmp, 'delivery')
+    const baseline = join(tmp, 'baseline')
+    await setRunner(dir, baseline, FLAKY_FAIL, 'test: baseline red')
+    const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+    await setRunner(dir, delivery, FLAKY_FAIL, 'fix(core): T-001 still red')
+    const res = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh', timeoutSec: 60 })
+    assert.equal(res.verdict, 'PASS_PREEXISTING', JSON.stringify(res))
+    assert.deepEqual(res.failures, [FLAKY_CASE])
+    assert.equal(await runnerCount(delivery), 1, '没有新失败时不应重跑')
+    assert.equal(await runnerCount(baseline), 1, '没有新失败时基线只跑一次')
+    await rm(dir, { recursive: true, force: true })
+    await rm(tmp, { recursive: true, force: true })
+  }
+  // b) 交付稳定失败、基线稳定绿 → 重跑后仍是 FAIL_NEW。
+  {
+    const dir = await makeRepo()
+    const tmp = await mkdtemp(join(tmpdir(), 'dsh-ts-flaky-'))
+    const delivery = join(tmp, 'delivery')
+    const baseline = join(tmp, 'baseline')
+    await setRunner(dir, baseline, 'echo "1 passed"\nexit 0', 'test: baseline green')
+    const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+    await setRunner(dir, delivery, FLAKY_FAIL, 'fix(core): T-001 stable red')
+    const res = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh', timeoutSec: 60 })
+    assert.equal(res.verdict, 'FAIL_NEW', JSON.stringify(res))
+    assert.deepEqual(res.failures, [FLAKY_CASE])
+    assert.deepEqual(res.flaky, [])
+    assert.equal(await runnerCount(delivery), 3, '稳定失败也应重跑 flakyProbe 次后才下结论')
+    await rm(dir, { recursive: true, force: true })
+    await rm(tmp, { recursive: true, force: true })
+  }
+  // c) 交付全绿 → PASS（不跑基线、不重跑）。
+  {
+    const dir = await makeRepo()
+    const tmp = await mkdtemp(join(tmpdir(), 'dsh-ts-flaky-'))
+    const delivery = join(tmp, 'delivery')
+    const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+    await setRunner(dir, delivery, 'echo "1 passed"\nexit 0', 'fix(core): T-001 green')
+    const res = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh', timeoutSec: 60 })
+    assert.equal(res.verdict, 'PASS', JSON.stringify(res))
+    assert.equal(await runnerCount(delivery), 1, '全绿时一次都不多跑')
+    await rm(dir, { recursive: true, force: true })
+    await rm(tmp, { recursive: true, force: true })
+  }
+  // d) 部分 flaky：稳定用例仍记失败，抖动的那条单独列出。
+  {
+    const dir = await makeRepo()
+    const tmp = await mkdtemp(join(tmpdir(), 'dsh-ts-flaky-'))
+    const delivery = join(tmp, 'delivery')
+    const baseline = join(tmp, 'baseline')
+    await setRunner(dir, baseline, 'echo "1 passed"\nexit 0', 'test: baseline green')
+    const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+    await setRunner(dir, delivery, `echo "FAILED tests/stable.test.js::stable_case"\nif [ "$n" -eq 1 ]; then echo "FAILED ${FLAKY_CASE}"; fi\nexit 1`, 'fix(core): T-001 partial flaky')
+    const res = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh', timeoutSec: 60 })
+    assert.equal(res.verdict, 'FAIL_NEW', JSON.stringify(res))
+    assert.deepEqual(res.failures, ['tests/stable.test.js::stable_case'])
+    assert.deepEqual(res.flaky, [FLAKY_CASE])
+    await rm(dir, { recursive: true, force: true })
+    await rm(tmp, { recursive: true, force: true })
+  }
+}
+
+/** T-040 flakyProbe=0：退化为现在的单次比对，一次都不重跑。 */
+async function testFlakyProbeDisabled() {
+  const dir = await makeRepo()
+  const tmp = await mkdtemp(join(tmpdir(), 'dsh-ts-flaky-'))
+  const delivery = join(tmp, 'delivery')
+  const baseline = join(tmp, 'baseline')
+  await setRunner(dir, baseline, 'echo "1 passed"\nexit 0', 'test: baseline green')
+  const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  await setRunner(dir, delivery, `if [ "$n" -eq 1 ]; then ${FLAKY_FAIL}; fi\necho "1 passed"\nexit 0`, 'fix(core): T-001 flaky-by-one')
+  const res = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh', timeoutSec: 60, flakyProbe: 0 })
+  assert.equal(res.verdict, 'FAIL_NEW', JSON.stringify(res))
+  assert.deepEqual(res.failures, [FLAKY_CASE])
+  assert.equal(res.flaky, undefined, JSON.stringify(res))
+  assert.equal(await runnerCount(delivery), 1, 'flakyProbe=0 时不得重跑交付命令')
+  assert.equal(await runnerCount(baseline), 1, 'flakyProbe=0 时基线只跑一次')
+  await rm(dir, { recursive: true, force: true })
+  await rm(tmp, { recursive: true, force: true })
+}
+
+/** T-040 兜底：重跑超时 / 重跑输出解析不出失败用例 → FAIL_TIMEOUT / FAIL_UNPARSED，不无限重试。 */
+async function testFlakyProbeBounded() {
+  // 重跑超时：按 FAIL_TIMEOUT 收手，不再跑后续轮次。
+  {
+    const dir = await makeRepo()
+    const tmp = await mkdtemp(join(tmpdir(), 'dsh-ts-flaky-'))
+    const delivery = join(tmp, 'delivery')
+    const baseline = join(tmp, 'baseline')
+    await setRunner(dir, baseline, 'echo "1 passed"\nexit 0', 'test: baseline green')
+    const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+    await setRunner(dir, delivery, `if [ "$n" -eq 1 ]; then ${FLAKY_FAIL}; fi\nsleep 5\nexit 1`, 'fix(core): T-001 slow rerun')
+    const res = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh', timeoutSec: 1 })
+    assert.equal(res.verdict, 'FAIL_TIMEOUT', JSON.stringify(res))
+    assert.match(res.reason, /超时/)
+    assert.equal(await runnerCount(delivery), 2, '超时后不得继续重试')
+    await rm(dir, { recursive: true, force: true })
+    await rm(tmp, { recursive: true, force: true })
+  }
+  // 重跑退出码非零但解析不出用例：不拿它判 flaky，按 FAIL_UNPARSED 收手。
+  {
+    const dir = await makeRepo()
+    const tmp = await mkdtemp(join(tmpdir(), 'dsh-ts-flaky-'))
+    const delivery = join(tmp, 'delivery')
+    const baseline = join(tmp, 'baseline')
+    await setRunner(dir, baseline, 'echo "1 passed"\nexit 0', 'test: baseline green')
+    const start = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+    await setRunner(dir, delivery, `if [ "$n" -eq 1 ]; then ${FLAKY_FAIL}; fi\necho boom\nexit 2`, 'fix(core): T-001 unparsable rerun')
+    const res = await verifyTests({ root: dir, startSha: start, testCmd: 'bash tests/run.sh', timeoutSec: 60 })
+    assert.equal(res.verdict, 'FAIL_UNPARSED', JSON.stringify(res))
+    assert.match(res.reason, /没有可识别的失败用例/)
+    assert.equal(await runnerCount(delivery), 2, '解析不出失败时不得继续重试')
+    await rm(dir, { recursive: true, force: true })
+    await rm(tmp, { recursive: true, force: true })
+  }
+}
+
+/** T-040 验收流：FLAKY 不计自动失败、不进 noprog，备注 / 返回里列出用例名。 */
+async function testFlakyAcceptNotAFailure() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await commit(dir, 'chore: ignore task state')
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  await startLoop({ store, config: { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3 }, max: 5, hours: 8 })
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: 'flaky 测试验收', priority: 'P2', module: 'accept', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const tmp = await mkdtemp(join(tmpdir(), 'dsh-ts-flaky-'))
+  const delivery = join(tmp, 'delivery')
+  await setRunner(dir, delivery, `if [ "$n" -eq 1 ]; then ${FLAKY_FAIL}; fi\necho "1 passed"\nexit 0`, 'fix(core): T-001 flaky runner')
+  const sha = (await gitText(dir, ['rev-parse', 'HEAD'])).trim()
+  const report = reportBlock({
+    NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: sha,
+    TEST_CMD: 'bash tests/run.sh',
+    TEST_RESULT: '基线 1 passed, 0 failed → 交付后 1 failed（重跑 2 次后 1 次红、2 次绿）',
+    TEST_CHANGES: '修改测试脚本', GATE: 'code-reviewer H×0 M×0；security-analyst 未涉及',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—', DECISION: '—', BLOCKER: '—', DERIVED: '—',
+    BRIEF: '交付了 flaky 的测试脚本。',
+  })
+  const res = await acceptReport({ store, reportText: report, rollback: false, config })
+  assert.equal(res.test.verdict, 'FLAKY', JSON.stringify(res.test))
+  assert.equal(res.status, '待验证', JSON.stringify(res))
+  const after = await store.load()
+  const task = after.backlog.tasks[0]
+  assert.doesNotMatch(task.note || '', /自动失败×/, `flaky 不得计自动失败：${task.note}`)
+  assert.match(task.note || '', /机器验收：FLAKY/)
+  assert.match(task.note || '', /flaky_case/, '备注要列出 flaky 用例名')
+  assert.equal(after.backlog.decisions.length, 0, 'flaky 不该挂待决策')
+  assert.equal((await store.readSession()).noprog, 0, 'flaky 不进 noprog')
+  assert.ok(res.warnings.some(w => /flaky/.test(w)), JSON.stringify(res.warnings))
+  await rm(dir, { recursive: true, force: true })
+  await rm(tmp, { recursive: true, force: true })
+}
+
 async function testDecisionAndInbox() {
   const dir = await makeRepo()
   const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
@@ -3338,6 +3553,11 @@ async function testContextRecoveryAnchor() {
 async function main() {  const tests = [
     ['backlog store + add + parse', testBacklogStore],
     ['verify tests + weakening audit', testVerifyAndWeakening],
+    ['flaky 探针：交付 ±1 次失败 + 基线全绿 → FLAKY，failures 为空、重跑不改工作区', testFlakyProbeClassifies],
+    ['flaky 探针：稳定失败 / 稳定通过 / 部分抖动仍按 FAIL_NEW / PASS / PASS_PREEXISTING', testFlakyProbeStable],
+    ['flaky 探针：flakyProbe=0 退化为单次比对，一次都不重跑', testFlakyProbeDisabled],
+    ['flaky 探针：重跑超时 / 解析不出失败用例 → FAIL_TIMEOUT / FAIL_UNPARSED，不无限重试', testFlakyProbeBounded],
+    ['flaky 探针：验收流不计自动失败、不进 noprog，备注列出用例名', testFlakyAcceptNotAFailure],
     ['先红后绿：天然会过的测试判 FAIL_NOT_RED，真回归测试 PASS', testRedGreenAcceptance],
     ['先红后绿：导入 / 收集 / 退化命令一律不放行，临时工作区清理', testRedGreenUncertain],
     ['先红后绿：验收流里拒掉天然会过的测试，换真测试后进待验证', testRedGreenAcceptFlow],
