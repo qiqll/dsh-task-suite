@@ -3,11 +3,12 @@
  * dsh-task — DeepSeek Harness 任务池终端命令。
  *
  * 对齐 claude-task 的 qtask：在任意终端查看任务池、答复「待决策 / 阻塞」、确认「待验证」。
- * 与 qtask 的区别是直接读写项目下的 .dsh/tasks/ 文件（不经过 inbox），复用 lib/ 的解析与
- * 状态机函数，只把持久化替换成「临时文件 + rename」的原子写，并在写后回读校验。
+ * 与 qtask 的区别是直接读写项目下的 .dsh/tasks/ 文件（不经过 inbox），复用 lib/ 的解析、
+ * 状态机与写盘函数：落盘统一走 lib/util.js 的 writeText（同目录临时文件 + rename 原子写），
+ * 写盘前由 store 校验并在写后回读比对 —— CLI 不再自带第二份写盘实现，避免两边漂移。
  */
 
-import { writeFile, rename, mkdir, rm, mkdtemp, readdir } from 'node:fs/promises'
+import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -91,32 +92,6 @@ function out(line = '') {
 
 function err(line = '') {
   process.stderr.write(`${line}\n`)
-}
-
-async function writeAtomic(path, text) {
-  // 同一个目录内写临时文件再 rename：rename 是原子的，不会留下半截 backlog。
-  const tmp = `${path}.tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`
-  await mkdir(dirname(path), { recursive: true })
-  try {
-    await writeFile(tmp, text, 'utf8')
-    await rename(tmp, path)
-  } catch (error) {
-    await rm(tmp, { force: true }).catch(() => {})
-    throw error
-  }
-}
-
-class CliStore extends TaskStore {
-  async saveBacklog(parsed) {
-    // 与 TaskStore.saveBacklog 同一套写盘校验（单元格 / 体积 / 增长率 / 回读），只是落盘更原子。
-    const text = await this.renderBacklogForSave(parsed)
-    await writeAtomic(this.backlogPath, text)
-    return text
-  }
-
-  async writeProgress(text) {
-    await writeAtomic(this.progressPath, text)
-  }
 }
 
 const ACTION_LABELS = {
@@ -236,7 +211,7 @@ async function cmdTickCheck(opts) {
     out(TICK_NOOP)
     return 0
   }
-  const store = new CliStore(root, { stateDir: STATE_DIR })
+  const store = new TaskStore(root, { stateDir: STATE_DIR })
   const result = await tickCheck({ store, config: store.config })
   out(result.text)
   return 0
@@ -451,7 +426,7 @@ async function selftest() {
   const describe = result => `exit=${result.code}${result.timedOut ? ' (timeout)' : ''}\n--- stdout ---\n${result.stdout}\n--- stderr ---\n${result.stderr}`
 
   const dir = await makeRoot('dsh-task-selftest-')
-  const store = new CliStore(dir, { stateDir: STATE_DIR })
+  const store = new TaskStore(dir, { stateDir: STATE_DIR })
   await store.init()
   const data = await store.load()
   addTasks(data.backlog, [
@@ -616,7 +591,7 @@ async function selftest() {
 
   await check('空池：--status 可用，--pass 报错（退出码 3）', async () => {
     const emptyPool = await makeRoot('dsh-task-empty-')
-    const emptyStore = new CliStore(emptyPool, { stateDir: STATE_DIR })
+    const emptyStore = new TaskStore(emptyPool, { stateDir: STATE_DIR })
     await emptyStore.init()
     const statusResult = await runCli(['--status', '-C', emptyPool], dir)
     if (statusResult.code !== 0) throw new Error(`空池 --status 退出码应为 0\n${describe(statusResult)}`)
@@ -628,7 +603,7 @@ async function selftest() {
 
   await check('--tick-check：一行 NOOP / ACT，找不到任务池也是 NOOP', async () => {
     const tickRoot = await makeRoot('dsh-task-tick-')
-    const tickStore = new CliStore(tickRoot, { stateDir: STATE_DIR })
+    const tickStore = new TaskStore(tickRoot, { stateDir: STATE_DIR })
     await tickStore.init()
     let tick = await runCli(['--tick-check', '-C', tickRoot], dir)
     if (tick.code !== 0 || tick.stdout.trim() !== 'NOOP') throw new Error(`空池应输出 NOOP\n${describe(tick)}`)
@@ -678,7 +653,7 @@ async function main(argv) {
   }
 
   const root = await resolveRoot(opts.dir)
-  const store = new CliStore(root, { stateDir: STATE_DIR })
+  const store = new TaskStore(root, { stateDir: STATE_DIR })
   try {
     await store.ensureInitialized()
   } catch (error) {
