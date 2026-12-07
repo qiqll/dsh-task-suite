@@ -1454,6 +1454,13 @@ async function testFlakyProbeStable() {
 
 /** T-040 flakyProbe=0：退化为现在的单次比对，一次都不重跑。 */
 async function testFlakyProbeDisabled() {
+  // 配置归一化：默认 2，0 关闭；空值 / 负数 / 非数字回落默认。
+  assert.equal(normalizeConfig({}).flakyProbe, 2)
+  assert.equal(normalizeConfig({ flakyProbe: 0 }).flakyProbe, 0)
+  assert.equal(normalizeConfig({ flakyProbe: 3 }).flakyProbe, 3)
+  assert.equal(normalizeConfig({ flakyProbe: null }).flakyProbe, 2)
+  assert.equal(normalizeConfig({ flakyProbe: -1 }).flakyProbe, 2)
+  assert.equal(normalizeConfig({ flakyProbe: 'abc' }).flakyProbe, 2)
   const dir = await makeRepo()
   const tmp = await mkdtemp(join(tmpdir(), 'dsh-ts-flaky-'))
   const delivery = join(tmp, 'delivery')
