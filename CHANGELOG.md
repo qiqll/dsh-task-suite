@@ -2,6 +2,12 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## Unreleased
+
+### Changed
+
+- **`task-loop` 主文件瘦身 8.2KB → 7.2KB**：两个 action 表格改成紧凑列表、删掉与 `reference/` 重复的解释；7 个冷路径 action（`stale` / `halted` / `not_running` / `decision` / `retry_or_stop` / `halt` / `fix_test_cmd`）移到 `skills/reference/loop-recovery.md` 新增的「§6 异常 action 速查」，主文件只留热路径（`dispatch` / `waiting` / `idle` / `stop` 与 `auto_accept` / `await_user` / `ask_user` / `review`）加一行指针。规则一条没删，只是把不常命中的部分改成按需加载。
+
 ## 1.2.6 — 2026-12-07
 
 两条外部反馈都落在同一个地方：**机器给出的结论，不能比它能证明的更多。**

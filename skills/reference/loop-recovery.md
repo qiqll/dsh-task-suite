@@ -31,6 +31,20 @@ worker 因 API 错误 / 连接重置 / 限流等平台原因停下、没交报�
 
 `task_loop action=tick` 返回 `stale`：先 `interrupt_agent` 停掉 `current.worker`，再按「无报告 FAILED」`task_accept`（任务退回待开始并计一次失败），然后 tick。阈值与看门狗判定见 `reference/loop-watchdog.md`。
 
+## 6. 异常 action 速查
+
+主文件只留热路径（正常一轮会碰到的 `dispatch` / `waiting` / `idle` / `stop` 与 `auto_accept` / `await_user` / `ask_user` / `review`）。下面这些命中时才看：
+
+| action | 处理 |
+|---|---|
+| `stale` | `interrupt_agent` 停掉 `current.worker`，按「无报告 FAILED」`task_accept`（退回待开始、计一次失败），再 tick。阈值见 `loop-watchdog.md`。 |
+| `halted` | 复述 `halt_note`（提交 + 半成品文件），问「继续（`resume`，带断点）」还是「放回（`requeue`）」；两个都不回滚。 |
+| `not_running` | 说明循环未启动；要跑就 `task_loop action=start`，别直接 tick。 |
+| `decision` | `requireCleanTree=true` 且工作区脏：转告问题与选项，清理后 tick；同一状况只挂一条。 |
+| `retry_or_stop` | 1 次回待开始 → tick 重派；连续 2 次已是「阻塞」→ 报需求方，不硬试。 |
+| `halt` | 出现非本任务提交：停止派发，贴提交列表等人工判定（不回滚）。 |
+| `fix_test_cmd` | 把 TEST_CMD 不合规原因发回同一 worker（同一 nonce），重给命令并重跑；不改验收标准。 |
+
 ## 5. 失败回滚
 
 `task_accept ... rollback=true` 时才回滚，且只在验收失败路径上发生：
