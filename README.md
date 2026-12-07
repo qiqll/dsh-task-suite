@@ -282,6 +282,7 @@ File mode keeps `TEST_CMD`, the weakening audit, the nonce, and the leftover-fil
 - **Commit attribution** (git): every commit in `git log START_SHA..HEAD` must mention the task ID; a foreign commit stops acceptance for manual handling.
 - **Change attribution** (file): compare against the start snapshot and list added/modified/deleted files; a mismatch with the report's `CHANGES` raises a warning.
 - **Baseline comparison**: when current tests fail, re-run the same command on the `git worktree` at START_SHA (git) or on the snapshot copy (file); only cases that also fail at baseline count as pre-existing. New failures → rejected.
+- **Flaky re-runs**: after new failures are found, delivery and baseline each re-run the command `flakyProbe` times (default 2, `0` disables; the baseline re-runs inside the same worktree, no rebuild). A case that is not red on every delivery run, or that is red on any baseline run, is marked `FLAKY`: `failures` is empty and the case names go to `flaky` — it **does not count as an automatic failure and does not bump noprog**. Only cases stable on both sides stay `FAIL_NEW`. But the delivery run itself was red, so a `FLAKY` delivery enters "verify" with the `⚠ flaky tests` hold marker: it **never defaults to pass**, and needs a manual `task_confirm`. A re-run timeout → `FAIL_TIMEOUT`; a re-run that fails without parseable cases → `FAIL_UNPARSED`; neither retries indefinitely.
 - **Test scope**: `TEST_CMD` must be a single command; `; | & $( > <` and
   `-k/--deselect/--ignore/--lf/--collect-only/--passWithNoTests` are rejected;
   any modified/deleted test file must be covered by the command's path arguments.
@@ -300,6 +301,7 @@ Override in `cordis.patch.yml` under `config`:
 |---|---|---|
 | `stateDir` | `.dsh/tasks` | Relative to the project root |
 | `testTimeoutSec` | `900` | Per-run test timeout |
+| `flakyProbe` | `2` | Re-runs of the delivery / baseline command to tell a real regression from a flaky test; `0` disables (single comparison) |
 | `defaultMaxTasks` | `10` | Max tasks delivered per loop |
 | `defaultMaxHours` | `8` | Max hours per loop |
 | `maxNoprog` | `3` | Consecutive no-progress rounds before auto-stop |
