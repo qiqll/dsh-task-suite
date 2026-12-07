@@ -2,6 +2,12 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## Unreleased
+
+### Fixed
+
+- **flaky 测试不再算任务失败**：基线比对只跑一次时，不稳定测试（在开工提交上恰好通过、交付后恰好失败）会被判 `FAIL_NEW` 并计一次 `自动失败×N`，两次转「阻塞」—— 一个跟任务无关的抖动就能卡住做对了的任务。现在判出新失败后，交付命令与基线命令各重跑 `flakyProbe` 次（新增配置，默认 2，`0` 关闭；基线在同一个 worktree 内重跑、不重建，重跑带 `PYTHONDONTWRITEBYTECODE=1` 等环境变量、不写工作区），逐用例归类：交付侧不是每次都红、或基线侧出现过红 → `FLAKY`（`failures` 为空、用例名进 `flaky`；部分抖动时 `FAIL_NEW` 只留稳定用例），`FLAKY` **不计自动失败、不涨 `noprog`**，只在告警与备注里列出；两边都稳定仍按 `FAIL_NEW`。重跑本身超时 → `FAIL_TIMEOUT`，重跑失败却解析不出用例 → `FAIL_UNPARSED`，都不会无限重试。两个 README 的配置表与验收说明、`skills/task-admin.md`、`task_accept` 描述同步。
+
 ## 1.2.5 — 2026-12-05
 
 这一版把「上下文」当一等公民：心跳不再需要整篇加载 skill（`--tick-check` 一行判定）、`task-loop` 主文件砍到一半（恢复 / 看门狗 / 通知模板按需展开）、压缩后系统提示与 `task_status` 都能把现场拉回来。顺手修了一个潜伏很久的数据损坏 —— 备注里的反斜杠每写回一轮就翻一倍，十几轮把 `backlog.md` 撑成 134MB 单行，`task_loop stop` 直接报 `Invalid string length`。

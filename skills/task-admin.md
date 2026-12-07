@@ -117,6 +117,8 @@
 
 `TEST_CMD` 的 `cd` 越出工作区（monorepo 里用绝对路径很常见）→ `UNVERIFIABLE`（不可验证）：基线重跑没法在开工提交的临时工作区里执行，属工具限制。交付运行通过时进「待验证」并标 `⚠ 机器无法核对`（不默认通过、不自动验收）；交付运行本身有失败时转「待决策」让人判断是不是既有失败。两种情况都**不计 `自动失败×N`、不写「先红后绿待决策」**，真正的歧义仍然保有那唯一一次人工判定机会。
 
+**flaky 不算失败**（`flakyProbe`，默认 2，`0` 关闭）：判出「新失败」后，机器把交付命令与基线命令各重跑 `flakyProbe` 次（基线在**同一个** worktree 里跑，不重建；重跑用 `PYTHONDONTWRITEBYTECODE=1` 之类环境变量，不写工作区）。逐用例归类：交付侧不是每次都红、或基线侧出现过红 → `FLAKY`；两边都稳定 → 仍按 `FAIL_NEW`。全部新失败都是 flaky 时 verdict 是 `FLAKY`（`failures` 为空、用例名进 `flaky`），部分 flaky 时 `FAIL_NEW` 只留稳定那部分、`flaky` 单独列出。`FLAKY` **不计 `自动失败×N`、不进 `noprog`**，只在告警与备注里列出用例名，任务照常进「待验证」。重跑本身超时 → `FAIL_TIMEOUT`，重跑失败但解析不出失败用例 → `FAIL_UNPARSED`，都不拿不稳定结果判 `FLAKY`、也不无限重试。
+
 归属支持 pytest 的 `文件::用例`、vitest/jest 的 `FAIL 文件 > …`、node --test 的 `test at 文件:行` + 裸用例名；裸用例名只在「本次只改一个测试文件」时算。`TEST_CMD` 里**入口脚本**（解释器后的第一个 token，也就是解释器要跑的那支脚本）改过会一起 overlay；参数位置一律不 overlay —— 哪怕带 shebang / 可执行位（那多半是这次要修的源码，盖进去基线就带着修复跑，真回归会被判成「基线就绿」）。两遍基线重跑各用独立工作区，上一遍留下的状态文件不会把新测试垫红。git 与文件快照两种模式都适用。
 
 **防篡改边界**：`验收方式：红转绿` 冻结进派发时的定义指纹，`task_accept` 应传 `definition_hash`（派发时 `task_pick` / `task_loop tick` 返回的 `definition_hash`，由调度员在派发那一刻记下，不经 worker）；忘了传时只按插件进程内派发时冻结的副本兜底（worker 改不到内存），插件中途重启过就拒绝验收、需重新派发。把 `current.json` 降级成旧版形状（删 `def_v` / `definition` / `definition_hash`）再删备注标记也绕不过去：`run.log` 的 `CLAIM` / `DISPATCH` 行留着同一任务的派发指纹（连 `nonce` 一起改也能对上），`definitionDrift` 据此判「记录被降级 = 篡改」，照旧挂「待决策」、不自动验收；只有派发日志里也找不到该任务的真·旧版 current 才按兼容口径放过。worker 若同时伪造 `current.json` 与 `run.log`，属于超出本地信任边界的攻击，不在门禁保证范围内——本仓库内没有仓库外的可信锚点。
