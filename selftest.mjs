@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert'
 import { access } from 'node:fs/promises'
-import { runProcess, gitText, shellQuote, cell, splitRow } from './lib/util.js'
+import { runProcess, gitText, shellQuote, cell, splitRow, writeText } from './lib/util.js'
 import { STATUS, renderBacklog } from './lib/markdown.js'
 import { TaskStore, normalizeConfig } from './lib/store.js'
 import { PROMPT_SECTION } from './index.js'
@@ -3616,6 +3616,80 @@ async function testContextRecoveryAnchor() {
   await rm(dir, { recursive: true, force: true })
 }
 
+/**
+ * T-041：writeText 走「同目录临时文件 + rename」的原子写。
+ * 覆盖三件事：成功写入内容完整且无 `.tmp-*` 残留；写入失败（writeFile / rename 抛错）时原文件
+ * 保持原内容、临时文件清理干净、错误照旧向上抛；连续 / 并发写不泄漏临时文件。顺带守住 CLI 不再
+ * 自带第二份写盘实现（两份实现漂移正是这条反馈的来源）。
+ */
+async function testWriteTextAtomic() {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-ts-write-'))
+  const sub = join(dir, 'nested')
+  const file = join(sub, 'backlog.md')
+  // 临时文件必须与目标同目录（跨目录 rename 不保证原子），且以 . 开头、名字带 .tmp-。
+  const leftovers = async () => (await readdir(sub)).filter(name => name.includes('.tmp-'))
+
+  try {
+    // 1) 正常写入：自动建父目录、UTF-8 按字节完整落盘、返回 undefined、覆盖后无残留。
+    assert.equal(await writeText(file, '第一版\n'), undefined)
+    assert.equal(await readFile(file, 'utf8'), '第一版\n')
+    const big = `# 任务池\n${'中文 & emoji 🚀 line\n'.repeat(500)}`
+    await writeText(file, big)
+    assert.equal(await readFile(file, 'utf8'), big)
+    assert.equal((await stat(file)).size, Buffer.byteLength(big, 'utf8'))
+    assert.deepEqual(await leftovers(), [])
+
+    // 2) writeFile 抛错（目录只读 → EACCES / EPERM）：原文件保持原内容、临时文件被清理、错误向上抛。
+    await chmod(sub, 0o500)
+    try {
+      await assert.rejects(
+        () => writeText(file, '半截内容\n'),
+        error => error.code === 'EACCES' || error.code === 'EPERM',
+      )
+      assert.equal(await readFile(file, 'utf8'), big, '写入失败后原文件必须保持原内容')
+      assert.deepEqual(await leftovers(), [], '写入失败后不能残留临时文件')
+    } finally {
+      await chmod(sub, 0o700)
+    }
+
+    // 3) rename 抛错（目标被占成目录）：同样清理临时文件、不破坏已存在的目标。
+    const targetDir = join(sub, 'as-dir')
+    await mkdir(targetDir, { recursive: true })
+    await writeText(join(targetDir, 'keep.txt'), 'keep\n')
+    await assert.rejects(() => writeText(targetDir, 'x\n'))
+    assert.equal(await readFile(join(targetDir, 'keep.txt'), 'utf8'), 'keep\n')
+    assert.deepEqual(await leftovers(), [], 'rename 失败后不能残留临时文件')
+
+    // 4) 连续写 100 次：内容完整、临时文件不泄漏。
+    for (let i = 0; i < 100; i++) await writeText(file, `round-${i}\n`)
+    assert.equal(await readFile(file, 'utf8'), 'round-99\n')
+    assert.deepEqual(await leftovers(), [])
+
+    // 5) 并发写同一目标：临时名带 pid / 时间戳 / 随机串，互不覆盖，最终必是其中一次的完整内容。
+    await Promise.all(Array.from({ length: 20 }, (_, i) => writeText(file, `concurrent-${i}\n`)))
+    assert.match(await readFile(file, 'utf8'), /^concurrent-\d+\n$/)
+    assert.deepEqual(await leftovers(), [])
+
+    // 6) 插件侧（store.init / saveBacklog → writeText）同样落在这条路径上：写完无残留、内容可读回。
+    const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+    await store.init()
+    const data = await store.load()
+    addTasks(data.backlog, [{ title: '原子写用例', priority: 'P2', module: '持久化', acceptance: 'node selftest.mjs' }])
+    await store.saveBacklog(data.backlog)
+    const stateFiles = await readdir(join(dir, '.dsh/tasks'))
+    assert.deepEqual(stateFiles.filter(name => name.includes('.tmp-')), [])
+    assert.match(await readFile(join(dir, '.dsh/tasks/backlog.md'), 'utf8'), /原子写用例/)
+
+    // 7) CLI 只复用 lib 的实现：不再自带 writeAtomic，也不直接 writeFile（避免两份实现漂移）。
+    const cliSource = await readFile(fileURLToPath(new URL('./bin/dsh-task', import.meta.url)), 'utf8')
+    assert.doesNotMatch(cliSource, /writeAtomic/)
+    assert.doesNotMatch(cliSource, /\bwriteFile\b/)
+  } finally {
+    await chmod(sub, 0o700).catch(() => {})
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
 async function main() {  const tests = [
     ['backlog store + add + parse', testBacklogStore],
     ['verify tests + weakening audit', testVerifyAndWeakening],
@@ -3681,6 +3755,7 @@ async function main() {  const tests = [
     ['任务定义冻结加固：防篡改 current / 规则 b 字段 / 伪造前导子句 / 反斜杠往返 / halt 恢复 / 删行重建', testDefinitionHardening],
     ['backlog 转义幂等：反斜杠 / 竖线备注连写 5 轮不涨；超单格 / 超体积 / 单次暴涨拒绝写入并点名任务；超大文件下 status / stop 不抛异常', testBacklogEscapeGuards],
     ['上下文丢失再定向：系统提示一行指引 + task_status 恢复锚点（任务 / phase / nonce / 已交付数）', testContextRecoveryAnchor],
+    ['writeText 原子写：成功内容完整 / 失败原文件不变且临时文件不残留 / 连续与并发写不泄漏', testWriteTextAtomic],
     ['skill 文档：主文件 ≤8KB 且含主干，子文档按需引用、打包清单与 README 覆盖', testSkillDocs],
   ]
   for (const [name, fn] of tests) {
