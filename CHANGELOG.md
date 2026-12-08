@@ -2,7 +2,15 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
-## Unreleased
+## 1.2.7 — 2026-12-08
+
+只有一件事：把调度员的手册**从 8.2KB 压到 7.2KB**。
+
+没有功能变更，也没删任何一条规则。改的是「什么时候读」——每次 tick 都会加载的主文件只留在正常一轮里真正会用到的那些（`dispatch` / `waiting` / `idle` / `stop`、`auto_accept` / `await_user` / `ask_user` / `review`）；7 个冷路径 action（`stale` / `halted` / `not_running` / `decision` / `retry_or_stop` / `halt` / `fix_test_cmd`）移到 `reference/loop-recovery.md` 新增的「§6 异常 action 速查」，主文件只留一行指针。
+
+起因是主文件已经顶到 8192 字节的上限——只剩 12 字节，下次加一句话测试就会红。顺带把两个 action 表格改成紧凑列表、删掉与 `reference/` 重复的解释。
+
+一句话：**用「冷路径多读一份文档」换「正常一轮少占 1KB 上下文」。**
 
 ### Changed
 
