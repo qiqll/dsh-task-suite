@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-suite",
-  "version": "1.2.2",
+  "version": "1.2.8",
   "title": {
     "zh": "任务流水线",
     "en": "Task Pipeline"
@@ -11,9 +11,10 @@
   },
   "category": "productivity",
   "screenshots": [
-    "https://raw.githubusercontent.com/qiqll/dsh-task-suite/v1.2.2/docs/screenshots/dashboard-running.png",
-    "https://raw.githubusercontent.com/qiqll/dsh-task-suite/v1.2.2/docs/screenshots/dashboard-overview.png",
-    "https://raw.githubusercontent.com/qiqll/dsh-task-suite/v1.2.2/docs/screenshots/dashboard-verify.png"
+    "https://raw.githubusercontent.com/qiqll/dsh-task-suite/v1.2.8/docs/screenshots/dashboard.gif",
+    "https://raw.githubusercontent.com/qiqll/dsh-task-suite/v1.2.8/docs/screenshots/dashboard-running.png",
+    "https://raw.githubusercontent.com/qiqll/dsh-task-suite/v1.2.8/docs/screenshots/dashboard-verify.png",
+    "https://raw.githubusercontent.com/qiqll/dsh-task-suite/v1.2.8/docs/screenshots/dashboard-overview.png"
   ],
   "homepage": "https://qiqll.github.io/dsh-task-suite/"
 }

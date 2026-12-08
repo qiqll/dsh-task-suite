@@ -25,6 +25,7 @@
     "media": {
       "icon": "assets/icon-512.png",
       "screenshots": [
+        "docs/screenshots/dashboard.gif",
         "docs/screenshots/dashboard-verify.png",
         "docs/screenshots/dashboard-running.png",
         "docs/screenshots/dashboard-overview.png"
@@ -32,12 +33,12 @@
     }
   },
   "release": {
-    "version": "1.2.0",
-    "ref": "433fcba07cefcd3aae71a6b1ab9d178295412b2e",
-    "updatedAt": "2026-11-26",
+    "version": "1.2.8",
+    "ref": "36d7c1cbeeea4899f3030532819722ee4bed32ac",
+    "updatedAt": "2026-12-08",
     "channel": "stable",
     "compatibility": "DeepSeek Harness 0.2.1-rc.5（作者本机验证，Node.js >= 20）；未在 Workshop 当前基线 @deepseek-ai/dsh@0.1.0-rc.6 上验证。",
-    "changelog": "https://github.com/qiqll/dsh-task-suite/releases/tag/v1.2.0",
+    "changelog": "https://github.com/qiqll/dsh-task-suite/releases/tag/v1.2.8",
     "capabilities": {
       "requiresFabric": false,
       "deepHook": false,
@@ -45,7 +46,7 @@
     },
     "profileBundle": {
       "packageName": "dsh-task-suite",
-      "spec": "1.2.0"
+      "spec": "1.2.8"
     },
     "updateFrom": null
   },
@@ -53,7 +54,7 @@
     "method": "profile-bundle",
     "protocol": "harness-profile",
     "label": "npm profile bundle",
-    "instructions": "dsh plugin --profile desktop add dsh-task-suite@1.2.0（Web profile 改为 --profile web；首次安装后需完整重启 DSH）",
+    "instructions": "dsh plugin --profile desktop add dsh-task-suite@1.2.8（Web profile 改为 --profile web；首次安装后需完整重启 DSH）",
     "source": null
   },
   "declarations": {

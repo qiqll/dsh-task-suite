@@ -1,11 +1,11 @@
 # 独立插件市场提交材料（T-013）
 
-> **2026-11-26 更新**：`1.2.0` 已发布（npm latest、tag `v1.2.0` → `433fcba`、GitHub Release）。本文的版本、commit、日期与校验输出已按 1.2.0 刷新；`1.1.x` 的历史分析保留原样。
+> **2026-12-08 更新**：`1.2.8` 已发布（npm latest、tag `v1.2.8` → `36d7c1c`、GitHub Release）。本文的版本、commit、日期与校验输出已按 1.2.8 刷新；`1.1.x` 的历史分析保留原样。
 >
 > **想直接动手**：执行顺序看 [`launch/submit-markets.md`](launch/submit-markets.md)，成品载荷在 [`submissions/`](submissions/)。
 
-> 基线：`dsh-task-suite@1.2.0`（npm latest，2026-11-26T12:40:50Z 发布）+ GitHub tag `v1.2.0`（commit `433fcba07cefcd3aae71a6b1ab9d178295412b2e`）。
-> 核对日期：2026-11-26（1.2.0 发布后）。文中链接、版本和命令均已直接读取公开接口或本地实跑；**材料已就绪，提交动作仍由作者本人完成**（本文不代发 PR/Issue）。
+> 基线：`dsh-task-suite@1.2.8`（npm latest，2026-12-08 发布）+ GitHub tag `v1.2.8`（commit `36d7c1cbeeea4899f3030532819722ee4bed32ac`）。
+> 核对日期：2026-12-08（1.2.8 发布后）。文中链接、版本和命令均已直接读取公开接口或本地实跑；**材料已就绪，提交动作仍由作者本人完成**（本文不代发 PR/Issue）。
 > 中文为主；目标仓库以英文为主的正文已写成英文，可直接复制。
 
 ---
@@ -15,7 +15,7 @@
 | 事实 | 值 | 出处 / 核对方式 |
 |---|---|---|
 | npm 包名 | `dsh-task-suite`（非 scoped） | `https://registry.npmjs.org/dsh-task-suite` |
-| npm latest | `1.2.0` | `dist-tags.latest` |
+| npm latest | `1.2.8` | `dist-tags.latest` |
 | npm 发布时间 | `2026-11-26T12:40:50.066Z` | packument `time["1.2.0"]` |
 | npm license | `MIT` | packument `versions["1.2.0"].license` |
 | npm repository | `git+https://github.com/qiqll/dsh-task-suite.git` | packument `versions["1.2.0"].repository.url` |

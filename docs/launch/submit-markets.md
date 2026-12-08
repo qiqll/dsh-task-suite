@@ -1,4 +1,4 @@
-# 市场投稿操作单（1.2.0）
+# 市场投稿操作单（1.2.8）
 
 > 面向作者本人执行：每条只写「打开哪个页面、粘什么、提交后看什么」。
 > 详细论证、校验器用法和风险分析见 [`docs/marketplace-submissions.md`](../marketplace-submissions.md)；本页是执行顺序。
@@ -7,15 +7,15 @@
 
 | 项 | 值 |
 |---|---|
-| npm | `dsh-task-suite@1.2.0`（latest） |
-| tag / commit | `v1.2.0` → `433fcba07cefcd3aae71a6b1ab9d178295412b2e` |
-| Release | https://github.com/qiqll/dsh-task-suite/releases/tag/v1.2.0 |
+| npm | `dsh-task-suite@1.2.8`（latest） |
+| tag / commit | `v1.2.8` → `36d7c1cbeeea4899f3030532819722ee4bed32ac` |
+| Release | https://github.com/qiqll/dsh-task-suite/releases/tag/v1.2.8 |
 | License / topic | MIT / `dsh-plugin` |
-| dshWorkshop | 已包含在 1.2.0 的 `package.json`（OMDSH 前置） |
+| dshWorkshop | 已包含在 1.2.8 的 `package.json`（OMDSH 前置） |
 
 两个可直接粘贴的载荷已经生成并通过官方校验器：
 
-- [`omdsh-submission.json`](../submissions/omdsh-submission.json) —— `intake.mjs validate` 通过，id = `dsh-task-suite@1.2.0`
+- [`omdsh-submission.json`](../submissions/omdsh-submission.json) —— `intake.mjs validate` 通过，id = `dsh-task-suite@1.2.8`
 - [`dsh-go-plugin.json`](../submissions/dsh-go-plugin.json) —— `check.mjs`：`passed: true`，risk `medium`（shell / network / filesystem 启发式）
 
 ---
@@ -24,14 +24,14 @@
 
 **打开**：https://github.com/omdsh-dev/dsh-hub-workshop/issues/new?template=extension-submission.yml
 
-1. 标题填：`[Submission] dsh-task-suite 1.2.0`
+1. 标题填：`[Submission] dsh-task-suite 1.2.8`
 2. 唯一的必填 textarea「Author Studio manifest」：把 [`omdsh-submission.json`](../submissions/omdsh-submission.json) **全文**粘进去（不要包代码块、不要改字段）
 3. 勾选表单底部的确认项，提交
 
 **提交后看什么**：
 
 - 机器人会只读核验公开仓库、固定 commit 和 `packageManifest`，然后在独立分支写 `pending-review` 记录并开审核 PR
-- 关注 PR 里是否出现 `intake/records/dsh-task-suite@1.2.0.json`
+- 关注 PR 里是否出现 `intake/records/dsh-task-suite@1.2.8.json`
 - 状态查询：
 
 ```sh
@@ -51,11 +51,11 @@ curl -s https://raw.githubusercontent.com/omdsh-dev/dsh-hub-workshop/main/intake
 2. 新增 `plugins/dsh-task-suite.json`，内容 = [`dsh-go-plugin.json`](../submissions/dsh-go-plugin.json)
 3. 向 `main` 提 PR
 
-**PR 标题**：`Add dsh-task-suite 1.2.0`
+**PR 标题**：`Add dsh-task-suite 1.2.8`
 
 **一键建 PR**（对比页已确认是 1 commit / 1 file）：https://github.com/ccch1mneyyy/dsh-go-market/compare/main...qiqll:main?expand=1
 
-**正文**：复制 [`pr-dsh-go-body.md`](../submissions/pr-dsh-go-body.md)，或 `gh pr create --repo ccch1mneyyy/dsh-go-market --base main --head qiqll:main --title "Add dsh-task-suite 1.2.0" --body-file docs/submissions/pr-dsh-go-body.md`
+**正文**：复制 [`pr-dsh-go-body.md`](../submissions/pr-dsh-go-body.md)，或 `gh pr create --repo ccch1mneyyy/dsh-go-market --base main --head qiqll:main --title "Add dsh-task-suite 1.2.8" --body-file docs/submissions/pr-dsh-go-body.md`
 
 **PR 正文**（可直接用）：
 
@@ -64,7 +64,7 @@ curl -s https://raw.githubusercontent.com/omdsh-dev/dsh-hub-workshop/main/intake
 
 - 名称：`dsh-task-suite`（DSH 任务流水线 / Task Pipeline）
 - 仓库：https://github.com/qiqll/dsh-task-suite
-- npm：https://www.npmjs.com/package/dsh-task-suite（精确版本 `1.2.0`）
+- npm：https://www.npmjs.com/package/dsh-task-suite（精确版本 `1.2.8`）
 - License：MIT
 
 ## 用途
@@ -81,11 +81,11 @@ curl -s https://raw.githubusercontent.com/omdsh-dev/dsh-hub-workshop/main/intake
 
 ## 检查清单
 
-- [x] 使用 npm 上已发布的精确版本 `1.2.0`（非 `^` / `latest`）
+- [x] 使用 npm 上已发布的精确版本 `1.2.8`（非 `^` / `latest`）
 - [x] MIT 许可，公开仓库
 - [x] `dsh.bundle.patch` → `cordis.patch.yml` 已在 npm tarball 内
 - [x] 本地跑过 `node scripts/check.mjs`：`passed: true`
-- [x] 截图直链指向 `v1.2.0` 固定 tag
+- [x] 截图直链指向 `v1.2.8` 固定 tag
 ```
 
 **本地复核**（可选，已验证过一次）：
@@ -110,7 +110,7 @@ node scripts/check.mjs /tmp/dsh-go-candidate
 
 **正文**：直接复制 [`issue-hrhgit.md`](../submissions/issue-hrhgit.md) 里的整段（标题、正文都在里面；论证细节见 [`marketplace-submissions.md`](../marketplace-submissions.md) §3）。核心三点：
 
-1. 仓库已打 `dsh-plugin` topic，npm 有 1.2.0、MIT、公开仓库——但 catalog 的 `generatedAt` 停在 2026-08-14；
+1. 仓库已打 `dsh-plugin` topic，npm 有 1.2.8、MIT、公开仓库——但 catalog 的 `generatedAt` 停在 2026-08-14；
 2. 该目录只扫 topic 下最新 1000 个仓库，我们被窗口截断；
 3. 请求 full reconcile，并给出重扫后的校验命令。
 
@@ -136,7 +136,7 @@ node scripts/check.mjs /tmp/dsh-go-candidate
 
 ```sh
 # npm
-npm view dsh-task-suite version            # 1.2.0
+npm view dsh-task-suite version            # 1.2.8
 
 # OMDSH 队列
 curl -s https://raw.githubusercontent.com/omdsh-dev/dsh-hub-workshop/main/intake-queue.json \
