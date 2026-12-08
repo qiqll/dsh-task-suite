@@ -72,6 +72,10 @@ task_loop action=tick        # 把返回的 worker_prompt 交给 subagent
 
 > 面板包含任务池、Agent、指标和事件流；截图来自真实运行中的 T-009，已裁掉本地工作区路径。「待验证」态（验收标准、怎么验、默认通过日）见 [`dashboard-verify.png`](docs/screenshots/dashboard-verify.png)。
 
+<img src="docs/screenshots/dashboard.gif" width="640" alt="60 秒演示：任务池 → 运行中 → 待验证 → 归档">
+
+> 60 秒演示（7.6 MB）：真实截图 + 运镜 + 字幕，不是录屏；每一帧的面板内容都来自真实运行。
+
 > 宣传画：[自评 vs 机器验收](docs/promo/promo-01.png) · [一条任务，四道关](docs/promo/promo-02.png)
 
 ## 安装
@@ -136,7 +140,7 @@ UI 依赖 [dsh-better-sidebar](https://github.com/omdsh-dev/DSH-better-sidebar)�
 | [awesome-dsh-plugin](https://awesome-dsh-plugin.com) | 分类 `workflow` | 卡片、安装与更新由该目录和 npm 版本驱动 |
 | [DSH Go](https://go.dshtui.com/p/dsh-task-suite) | `plugins/dsh-task-suite.json`，2026-11-27 合并 | 条目锁定精确 npm 版本；索引由市场仓库重建 |
 
-详情页的 AppStore 风格截图来自仓库根目录的 [`screenshots.json`](screenshots.json)，共 4 张（面板总览、运行中、待验证、流程示意），文件在 [`docs/screenshots/`](docs/screenshots/)。改图只需改这个 JSON，不必重新发版。
+详情页的 AppStore 风格截图来自仓库根目录的 [`screenshots.json`](screenshots.json)，共 5 项（60 秒 GIF + 面板总览、运行中、待验证、流程示意），文件在 [`docs/screenshots/`](docs/screenshots/)。改图只需改这个 JSON，不必重新发版。
 
 ## 快速开始
 

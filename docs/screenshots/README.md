@@ -10,11 +10,20 @@
 | `dashboard-running.png` | 已有 | 真实 T-009 运行中：当前任务、worker、指标、事件流；1128×1536，无本地路径 |
 | `pipeline-overview.png` | 已有 | 流程示意：主 Agent 调度 → 后台 worker → 机器验收；2560×1120 |
 | `dashboard-verify.png` | 已有 | 真实「待验证」态：T-018 展开显示验收标准、怎么验与默认通过日；1126×1662，无本地路径 |
-| `dashboard.gif` | 可选 | 60 秒演示，见 `docs/demo.md` |
+| `dashboard.gif` | 已有 | 60 秒演示：真实截图 + 运镜 + 字幕，800×450 / 13 fps / 7.6 MB；由 `scripts/dashboard_gif.py` 生成 |
 
-**当前状态（2026-11-26）**：4 张 PNG 已全部就位，`dashboard-verify.png` 是 T-018 处于「待验证」时从真实面板截的（验收标准 + 怎么验 + 默认通过日同屏）。`dashboard.gif` 仍为可选项，没有也能发布；补录后加到本表并在 `docs/demo.md` 里对齐分镜即可。
+**当前状态（2026-12-08）**：4 张 PNG 已全部就位，`dashboard-verify.png` 是 T-018 处于「待验证」时从真实面板截的（验收标准 + 怎么验 + 默认通过日同屏）。
 
-仓库根目录的 [`screenshots.json`](../../screenshots.json) 是 dsh-market 详情页截图的唯一来源：路径相对该文件、指向本目录已有 PNG，1–8 张。市场展示顺序即数组顺序（当前为 `dashboard-overview` → `dashboard-running` → `dashboard-verify` → `pipeline-overview`）；增删截图时同步更新该文件。
+`dashboard.gif` 已补：**它是「真实截图 + 运镜 + 字幕」的合成动画，不是屏幕录制**——每一帧里的面板内容都取自上面那 4 张真实 PNG，没有重绘、没有假数据；但滚动和字幕是脚本加的。重新生成：
+
+```bash
+python3 scripts/dashboard_gif.py              # 60 秒完整版（约 10 秒渲染）
+python3 scripts/dashboard_gif.py --seconds 8  # 短预览，调分镜时用
+```
+
+分镜对应 `docs/demo.md` 的六段：标题 → 面板总览 → 运行中 → 待验证 → 流程示意 → 安装 + 仓库地址。要换成新截图，直接替换本目录同名 PNG 后重跑脚本即可。
+
+仓库根目录的 [`screenshots.json`](../../screenshots.json) 是 dsh-market 详情页截图的唯一来源：路径相对该文件、指向本目录已有 PNG，1–8 张，首项即市场卡片的动图/首图。市场展示顺序即数组顺序（当前为 `dashboard.gif` → `dashboard-overview` → `dashboard-running` → `dashboard-verify` → `pipeline-overview`）；增删截图时同步更新该文件。
 
 ## 录制要求
 

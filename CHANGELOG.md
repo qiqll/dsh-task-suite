@@ -2,6 +2,14 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## Unreleased
+
+### Added
+
+- **60 秒面板演示 GIF**（`docs/screenshots/dashboard.gif`）：800×450 / 12.5 fps / 7.6 MB，分镜为标题 → 面板总览 → 运行中 → 待验证 → 流程示意 → 安装与仓库地址。**是「真实截图 + 运镜 + 字幕」的合成动画，不是屏幕录制**——每帧面板内容取自 `docs/screenshots/` 下 4 张真实 PNG，没有重绘也没有假数据；生成脚本 `scripts/dashboard_gif.py`（`--seconds` 可出短预览），换截图后重跑即可。中英 README 已嵌入，`docs/screenshots/README.md` 与 `docs/demo.md` 写清了这一点，避免被当成录屏。
+- **市场素材回归测试**：`selftest` 新增 `testMarketAssets`——`screenshots.json` 里的每个路径都必须存在且是图片、数量 1–8、GIF ≤8 MB。防止改素材时留下死链，或把几十兆的 GIF 塞进市场页。
+- **面板顶部加了反馈入口**：此前只有面板页脚的「反馈 / Report an issue」链接，要滚到底才看得到；现在标题右侧常驻一个「反馈」，直接指向 issue 模板选择页（`issues/new/choose`）。页脚那个保留。
+
 ## 1.2.7 — 2026-12-08
 
 只有一件事：把调度员的手册**从 8.2KB 压到 7.2KB**。

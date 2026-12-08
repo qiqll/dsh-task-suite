@@ -198,8 +198,8 @@ https://qiqll.github.io/dsh-task-suite/?utm_source=<channel>&utm_medium=<medium>
 
 | 项 | 用途 | 说明 |
 |---|---|---|
-| `docs/screenshots/dashboard.gif` | V2EX / 即刻 / Discord 动态演示 | 45–60 秒、≤8 MB、12–15 fps；录制方法见 `docs/screenshots/README.md` |
-| `docs/screenshots/dashboard-verify.png` | 「待验证」状态图 | 目前缺；没有就用 `dashboard-running.png` 顶上 |
+| `docs/screenshots/dashboard.gif` | V2EX / 即刻 / Discord 动态演示 | 已有：60 秒、800×450、12.5 fps、7.6 MB；真实截图 + 运镜合成，`python3 scripts/dashboard_gif.py` 可重生成 |
+| `docs/screenshots/dashboard-verify.png` | 「待验证」状态图 | 已有（真实 T-018「待验证」态） |
 | 图床账号（sm.ms 等） | V2EX 正文插图 | V2EX 不能直传本地图；也可用 GitHub raw 直链 |
 | V2EX 账号 | 发分享创造 | 新号可能被限制发帖，先养号或换老号 |
 | 即刻账号 | 发短帖 | 需绑定手机号 |

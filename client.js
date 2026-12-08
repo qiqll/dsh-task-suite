@@ -308,6 +308,8 @@ window.__ModuleLoader__.load({
           .dts-muted { color:var(--dsw-alias-label-secondary); }
           .dts-link { color:inherit; text-decoration:underline; text-underline-offset:2px; }
           .dts-link:hover { color:var(--dsw-alias-brand-primary); }
+          .dts-top-actions { display:flex; align-items:center; gap:8px; flex:none; }
+          .dts-top-link { font-size:11px; white-space:nowrap; }
           .dts-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background:var(--dsw-alias-bg-layer-2); border-radius:4px; padding:1px 4px; }
           /* 窄屏（< 520px）：中文不破版，徽章换行，指标两列变一列；长英文/路径省略。 */
           @media (max-width: 520px) {
@@ -338,7 +340,9 @@ window.__ModuleLoader__.load({
           h('div', null,
             h('div', { className: 'dts-title' }, '任务流水线'),
             h('div', { className: 'dts-sub' }, 'Task Suite · 只读仪表盘')),
-          h('button', { className: 'dts-refresh', onClick: () => { setLoading(true); setRefresh(v => v + 1) } }, loading ? '…' : '刷新')),
+          h('div', { className: 'dts-top-actions' },
+            h('a', { className: 'dts-link dts-top-link', href: 'https://github.com/qiqll/dsh-task-suite/issues/new/choose', target: '_blank', rel: 'noreferrer', title: '反馈 / Report an issue' }, '反馈'),
+            h('button', { className: 'dts-refresh', onClick: () => { setLoading(true); setRefresh(v => v + 1) } }, loading ? '…' : '刷新'))),
         error ? h('div', { className: 'dts-error' }, error) : null,
         state && !state.initialized
           ? h('div', null,

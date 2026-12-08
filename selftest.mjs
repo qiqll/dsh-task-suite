@@ -3505,6 +3505,27 @@ async function testBacklogEscapeGuards() {
   }
 }
 
+// T-008：市场素材看板——screenshots.json 指向的文件必须存在，GIF 不能失控到打不开。
+async function testMarketAssets() {
+  const root = fileURLToPath(new URL('.', import.meta.url))
+  const raw = await readFile(join(root, 'screenshots.json'), 'utf8')
+  const data = JSON.parse(raw)
+  const list = data.screenshots
+  assert.ok(Array.isArray(list), 'screenshots.json 应有 screenshots 数组')
+  assert.ok(list.length >= 1 && list.length <= 8, `市场截图应为 1–8 张，实际 ${list.length}`)
+  for (const rel of list) {
+    const abs = join(root, rel)
+    const st = await stat(abs).catch(() => null)
+    assert.ok(st?.isFile(), `screenshots.json 指向的文件不存在：${rel}`)
+    assert.match(rel, /\.(png|gif|jpe?g|webp)$/i, `市场截图只接受图片：${rel}`)
+  }
+  const gif = list.find(rel => rel.toLowerCase().endsWith('.gif'))
+  if (gif) {
+    const st = await stat(join(root, gif))
+    assert.ok(st.size <= 8 * 1024 * 1024, `市场 GIF 应 ≤8MB，实际 ${(st.size / 1048576).toFixed(1)}MB`)
+  }
+}
+
 // T-036：task-loop skill 拆成主干 + 按需子文档后，守住体积、主干与引用一致性。
 async function testSkillDocs() {
   const root = fileURLToPath(new URL('.', import.meta.url))
@@ -3757,6 +3778,7 @@ async function main() {  const tests = [
     ['上下文丢失再定向：系统提示一行指引 + task_status 恢复锚点（任务 / phase / nonce / 已交付数）', testContextRecoveryAnchor],
     ['writeText 原子写：成功内容完整 / 失败原文件不变且临时文件不残留 / 连续与并发写不泄漏', testWriteTextAtomic],
     ['skill 文档：主文件 ≤8KB 且含主干，子文档按需引用、打包清单与 README 覆盖', testSkillDocs],
+    ['市场素材：screenshots.json 指向的文件都存在、GIF ≤8MB', testMarketAssets],
   ]
   for (const [name, fn] of tests) {
     try {
