@@ -2,6 +2,20 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## 1.4.0 — 2026-12-09
+
+第二个里程碑：**派发锁，补上任务状态拦不住的那次重复调用。**
+
+`current.json` 只能阻止调度员再 tick 一次；它拦不住模型在同一回合里把同一份 worker prompt 再交给 `subagent` 一次。那种情况下两个 worker 会同时写同一个工作区，而验收只认第一个报告。现在插件注册一个全局 `tools.guard`：worker prompt 里的 `报告口令（NONCE）` 就是派发租约，同一 NONCE 只允许一个 `subagent` 启动，重复调用直接返回拒绝理由。
+
+租约只活在插件进程内，不写任务池状态；验收 `finish`、`halt`、`requeue`、`task_reject`、`task_confirm`、`task_answer` 和 P0 插队都会释放。第一次 `subagent` 调用本身失败（没有创建 child、`subagent/start` 没发生）时，60 秒重试窗口后允许再试一次，避免一次工具错误把任务卡死。`task_loop` 的 `dispatch` 说明和 `selftest` 都同步了这条契约。
+
+### Added
+
+- **派发租约**（`lib/dispatchlock.js`）：`claimTask` 在自动派发时按 NONCE 登记；`tools.guard` 只对带 `报告口令（NONCE）` 的 `subagent` 调用生效，review / 其它子 agent 不受影响；`subagent/start` 观察器把已启动的租约标成 started，阻止失败重试窗口误放行。
+- **释放路径**：`acceptReport` 的 `finish`、两个 `TASK_MISSING` 分支、`haltLoop`、`requeueHalted`、`task_pick interrupt`、`task_reject`、`task_confirm`、`task_answer` 都会清除租约；`stopLoop` 故意不清（worker 可能还在跑）。
+- **回归测试**：`selftest` 新增「同一 NONCE 只允许一个 subagent，交付后释放」，覆盖首次放行、重复拒绝、无 NONCE 的 review 放行、start 后不再重试、60 秒重试窗口，以及 `claimTask` → `acceptReport` 的真实接线。
+
 ## 1.3.0 — 2026-12-09
 
 第一个里程碑：**给 skill 上下文做减法，不改状态机。**

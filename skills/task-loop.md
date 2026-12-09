@@ -27,6 +27,7 @@
 1. `task_loop action=tick`，按返回 `action` 分派：
 
 - `dispatch`：`subagent` 原文派发，**记下 `definition_hash`**（验收要传，`run.log` 的 `DISPATCH` 行也有）；回「T-0NN 已派给后台 worker」，**结束本回合**等通知。
+  - **只派一次**：同一份 worker prompt（同一 NONCE）只允许一个 `subagent` 启动，重复调用会被工具守卫拒绝。第一次调用失败且没观察到 child 启动时，60 秒后可重试；要主动重派先 `halt` / `requeue` / `interrupt`。
 - `waiting`：已有 worker，只回状态、结束回合；不轮询、不重派。
 - `idle`：贴待决策（问题+选项）、待验证、阻塞、inbox 数；不找活、不发明需求。
 - `stop`：转 E。

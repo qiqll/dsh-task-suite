@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createTools } from './lib/tools.js'
 import { buildDashboard, resolveDashboardCwd } from './lib/dashboard.js'
+import { dispatchLeaseReason, noteSubagentStarted } from './lib/dispatchlock.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SKILLS_DIR = join(HERE, 'skills')
@@ -78,6 +79,14 @@ function registerDashboard(ctx, config) {
 export function apply(ctx, config) {
   for (const definition of createTools(ctx, config)) {
     ctx.effect(() => ctx.tools.register(definition), `dsh-task-suite: tool ${definition.name}`)
+  }
+
+  // 同一份 worker prompt 只允许一个 subagent 启动；状态里的 current 拦不住重复的工具调用。
+  if (typeof ctx.tools?.guard === 'function') {
+    ctx.effect(() => ctx.tools.guard(exec => dispatchLeaseReason(exec)), 'dsh-task-suite: dispatch lease guard')
+  }
+  if (typeof ctx.on === 'function') {
+    ctx.effect(() => ctx.on('subagent/start', () => noteSubagentStarted()), 'dsh-task-suite: subagent start observer')
   }
 
   for (const descriptor of SKILL_DESCRIPTORS) {

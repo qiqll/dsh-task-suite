@@ -11,7 +11,7 @@
 [![DSH plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-a78bfa)](https://github.com/qiqll/dsh-task-suite)
 [![awesome-dsh-plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
 
-[**介绍页**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [插件市场](https://awesome-dsh-plugin.com) · [Release 1.3.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.3.0)
+[**介绍页**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [插件市场](https://awesome-dsh-plugin.com) · [Release 1.4.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.4.0)
 
 把 Claude 的 `task-*` 任务体系移植到 DeepSeek Harness：一份 Markdown 任务池、一套状态机、主会话调度、后台 worker、机器验收，以及一个只读的可视化面板。
 
@@ -283,6 +283,7 @@ BRIEF:
 ## 验收与防作弊
 
 - **nonce**：每次 claim 生成一次性口令，旧报告/重复通知直接丢弃。
+- **派发租约**：同一份 worker prompt（同一 nonce）只允许启动一个 `subagent`，重复调用会被工具守卫拒绝。验收、`halt`、`requeue`、打回、确认、答复时释放；第一次调用没创建 child 就失败时，60 秒重试窗口内允许再试一次。
 - **提交归属**（git）：`git log START_SHA..HEAD` 里每个 commit 的 message 必须含任务 ID；出现别人的 commit → 停下，不自动处理。
 - **改动归属**（文件）：与开工快照比对，新增/修改/删除都列出；报告 `CHANGES` 与实际不符会告警。
 - **基线比对**：当前测试失败时，在 `git worktree` 的 START_SHA（git）或快照副本（文件）上重跑同一命令，只有「基线也失败」的用例才算既有失败；新失败 → 打回。

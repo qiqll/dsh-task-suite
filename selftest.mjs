@@ -20,6 +20,7 @@ import { definitionHash, definitionHashV1, definitionHashV2, taskDefinition, acc
 import { isPassAnswer, isRejectAnswer, routeDecision } from './lib/decide.js'
 import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged } from './lib/verify.js'
 import { weakeningExplained } from './lib/accept.js'
+import { armDispatchLease, clearDispatchLease, dispatchLeaseReason, noteSubagentStarted, LEASE_RETRY_MS, _resetDispatchLeases } from './lib/dispatchlock.js'
 import { buildSignalContext, verifySignals } from './lib/signals.js'
 import { notifyTask, composeNotifyMessage, notifySettings } from './lib/notify.js'
 
@@ -151,6 +152,67 @@ BRIEF:
   const reportBad = report.replace(claim.nonce, 'deadbeef')
   const late = await acceptReport({ store, reportText: reportBad, rollback: false, config: { testTimeoutSec: 900, maxDerivedPerParent: 3, maxDerivedDepth: 2 } })
   assert.equal(late.code, 'NO_CURRENT')
+  await rm(dir, { recursive: true, force: true })
+}
+
+async function testDispatchLease() {
+  _resetDispatchLeases()
+  const prompt = '任务 ID：T-019\n报告口令（NONCE）：abc123'
+  const exec = { name: 'subagent', arguments: { prompt } }
+  armDispatchLease({ task: 'T-019', nonce: 'abc123', prompt })
+  assert.equal(dispatchLeaseReason(exec, 1000), undefined)
+  assert.match(dispatchLeaseReason(exec, 1001), /拒绝重复派发/)
+  // 没有 NONCE 的 review 子 agent 不受影响；别的工具也不受影响。
+  assert.equal(dispatchLeaseReason({ name: 'subagent', arguments: { prompt: '审查 T-019 的改动' } }, 1002), undefined)
+  assert.equal(dispatchLeaseReason({ name: 'task_accept', arguments: { prompt } }, 1003), undefined)
+  // 观察到 subagent/start 后，第一次调用失败的重试窗口不再放行。
+  noteSubagentStarted()
+  assert.match(dispatchLeaseReason(exec, 1004), /拒绝重复派发/)
+  clearDispatchLease({ task: 'T-019', nonce: 'abc123' })
+  assert.equal(dispatchLeaseReason(exec, 1005), undefined)
+
+  // 没观察到 start：超过重试窗口后允许再试一次，随后重新上锁。
+  _resetDispatchLeases()
+  armDispatchLease({ task: 'T-019', nonce: 'abc123', prompt })
+  assert.equal(dispatchLeaseReason(exec, 10_000), undefined)
+  assert.match(dispatchLeaseReason(exec, 10_001), /拒绝重复派发/)
+  assert.equal(dispatchLeaseReason(exec, 10_000 + LEASE_RETRY_MS), undefined)
+  assert.match(dispatchLeaseReason(exec, 10_000 + LEASE_RETRY_MS + 1), /拒绝重复派发/)
+
+  // 接线：claimTask 登记租约，acceptReport 收尾时清除。
+  _resetDispatchLeases()
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '派发锁', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'auto', dirtyPaths: [] })
+  const workerExec = { name: 'subagent', arguments: { prompt: claim.prompt } }
+  assert.equal(dispatchLeaseReason(workerExec), undefined)
+  assert.match(dispatchLeaseReason(workerExec), /拒绝重复派发/)
+  const sha = await commit(dir, 'feat(core): T-001 dispatch lease')
+  const report = `=== TASK-AUTO REPORT ===
+NONCE: ${claim.nonce}
+RESULT: DONE
+TASK: T-001
+START_SHA: ${claim.startSha}
+COMMITS: ${sha}
+TEST_CMD: bash tests/run.sh
+TEST_RESULT: 基线 1 passed, 0 failed → 交付后 1 passed, 0 failed；既有失败：—
+TEST_CHANGES: —
+GATE: code-reviewer H×0 M×0；跳过 —；security-analyst 未涉及
+ACCEPTANCE: bash tests/run.sh（来源：backlog）
+ASSUMPTIONS: —
+DECISION: —
+BLOCKER: —
+DERIVED: —
+BRIEF:
+派发锁接线完成。
+=== END REPORT ===`
+  const res = await acceptReport({ store, reportText: report, rollback: false, config: { testTimeoutSec: 900, maxDerivedPerParent: 3, maxDerivedDepth: 2 } })
+  assert.equal(res.code, 'ACCEPTED')
+  assert.equal(dispatchLeaseReason(workerExec), undefined)
   await rm(dir, { recursive: true, force: true })
 }
 
@@ -3776,6 +3838,7 @@ async function main() {  const tests = [
     ['先红后绿：文件快照模式同样核对', testRedGreenFileMode],
     ['loop start / inbox merge / decision report', testDecisionAndInbox],
     ['claim + accept happy path + nonce gate', testClaimAcceptHappy],
+    ['派发锁：同一 NONCE 只允许一个 subagent，交付后释放', testDispatchLease],
     ['审计证据：开工提交 / 定义指纹 / 测试结论 / 输出尾部进 run.log 与归档记录', testAuditEvidence],
     ['审计证据：文件快照模式的开工提交记为快照模式', testAuditEvidenceFileMode],
     ['file mode: claim + accept happy path', testFileModeHappy],

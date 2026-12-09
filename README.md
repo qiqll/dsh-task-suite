@@ -11,7 +11,7 @@
 [![DSH plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-a78bfa)](https://github.com/qiqll/dsh-task-suite)
 [![awesome-dsh-plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
 
-[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.3.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.3.0)
+[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.4.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.4.0)
 
 A port of Claude's `task-*` workflow to DeepSeek Harness: a Markdown task pool, a state machine, a lead session that schedules instead of coding, background workers with fresh context, machine acceptance, and a read-only live dashboard.
 
@@ -283,6 +283,7 @@ File mode keeps `TEST_CMD`, the weakening audit, the nonce, and the leftover-fil
 ## Acceptance and anti-cheating
 
 - **nonce**: every claim mints a one-time token; stale reports or duplicate notices are discarded.
+- **Dispatch lease**: the same worker prompt (same nonce) can launch only one `subagent`; a duplicate call is rejected by the tool guard. The lease is released on acceptance, `halt`, `requeue`, reject, confirm, or answer; if the first call failed before the child started, a 60-second retry window allows one more attempt.
 - **Commit attribution** (git): every commit in `git log START_SHA..HEAD` must mention the task ID; a foreign commit stops acceptance for manual handling.
 - **Change attribution** (file): compare against the start snapshot and list added/modified/deleted files; a mismatch with the report's `CHANGES` raises a warning.
 - **Baseline comparison**: when current tests fail, re-run the same command on the `git worktree` at START_SHA (git) or on the snapshot copy (file); only cases that also fail at baseline count as pre-existing. New failures → rejected.
