@@ -14,7 +14,7 @@ import { verifyTests, checkTestWeakening, parseFailures } from './lib/verify.js'
 import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog, watchdogThresholds, watchdogAdvisory, timeoutSummary } from './lib/loop.js'
 import { tickCheck } from './lib/tickcheck.js'
 import { currentWork } from './lib/tasks.js'
-import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState } from './lib/verifyflow.js'
+import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState, HOLD_MARKERS } from './lib/verifyflow.js'
 import { createTools } from './lib/tools.js'
 import { definitionHash, definitionHashV1, definitionHashV2, taskDefinition, acceptanceClause, _clearFrozenDefinitions, definitionDrift, restoreDefinition, frozenRedGreen, redGreenMode, claimRecordedDefinitionHash } from './lib/tasks.js'
 import { isPassAnswer, isRejectAnswer, routeDecision } from './lib/decide.js'
@@ -3526,32 +3526,47 @@ async function testMarketAssets() {
   }
 }
 
-// T-036：task-loop skill 拆成主干 + 按需子文档后，守住体积、主干与引用一致性。
+// T-036 / 1.3.0：skill 拆成主干 + 按需子文档，守住体积、主干、引用与「同一规则只有一份」。
 async function testSkillDocs() {
   const root = fileURLToPath(new URL('.', import.meta.url))
   const skillsDir = join(root, 'skills')
+  const readSkill = (name) => readFile(join(skillsDir, name), 'utf8')
+  const sizeOf = async (name) => (await stat(join(skillsDir, name))).size
+
   const mainPath = join(skillsDir, 'task-loop.md')
   const main = await readFile(mainPath, 'utf8')
-  const bytes = (await stat(mainPath)).size
+  const admin = await readSkill('task-admin.md')
+  const worker = await readSkill('task-worker.md')
 
-  // 1) 主文件只留主干：≤ 8KB，且 start / tick / accept / halt / stop 都在
-  assert.ok(bytes <= 8 * 1024, `task-loop.md 应 ≤ 8KB，实际 ${bytes} 字节`)
+  // 1) 主文件只留主干：loop ≤ 8KB；admin / worker 各自守住热路径上限。
+  assert.ok((await sizeOf('task-loop.md')) <= 8 * 1024, `task-loop.md 应 ≤ 8KB，实际 ${await sizeOf('task-loop.md')} 字节`)
+  assert.ok((await sizeOf('task-admin.md')) <= 12 * 1024, `task-admin.md 热点路径应 ≤ 12KB，实际 ${await sizeOf('task-admin.md')} 字节`)
+  assert.ok((await sizeOf('task-worker.md')) <= 9 * 1024, `task-worker.md 热点路径应 ≤ 9KB，实际 ${await sizeOf('task-worker.md')} 字节`)
   for (const marker of ['task_loop action=start', 'task_loop action=tick', 'task_accept', 'task_loop action=halt', 'task_loop action=stop']) {
     assert.ok(main.includes(marker), `task-loop.md 缺少主干内容：${marker}`)
   }
   assert.match(main, /按需细读/, '主文件应说明子文档是按「需要时读」而不是一开始全读')
+  assert.match(admin, /reference\/acceptance\.md/, 'task-admin.md 应把机器判据链到按需文档')
+  assert.match(admin, /reference\/admin-delivery\.md/, 'task-admin.md 应把关闭 / 归档细节链到按需文档')
+  assert.match(worker, /reference\/acceptance\.md/, 'task-worker.md 应把 TEST_CMD / 红转绿细则链到按需文档')
+  assert.match(worker, /reference\/worker-derived\.md/, 'task-worker.md 应把衍生任务细则链到按需文档')
 
-  // 2) 子文档在 skills/reference/ 下，且都被主文件链接引用
-  const refs = [...new Set([...main.matchAll(/reference\/(loop-[a-z-]+\.md)/g)].map(m => m[1]))].sort()
-  assert.deepEqual(refs, ['loop-notify.md', 'loop-recovery.md', 'loop-watchdog.md'], `主文件引用的子文档：${refs.join(', ') || '无'}`)
+  // 2) 三份主文件各自只引用自己需要的子文档
+  const refsOf = (text) => [...new Set([...text.matchAll(/reference\/([a-z-]+\.md)/g)].map(m => m[1]))].sort()
+  const refs = refsOf(main)
+  assert.deepEqual(refs, ['acceptance.md', 'loop-notify.md', 'loop-recovery.md', 'loop-watchdog.md'], `task-loop 引用的子文档：${refs.join(', ') || '无'}`)
+  assert.deepEqual(refsOf(admin), ['acceptance.md', 'admin-delivery.md'], `task-admin 引用的子文档：${refsOf(admin).join(', ') || '无'}`)
+  assert.deepEqual(refsOf(worker), ['acceptance.md', 'worker-derived.md'], `task-worker 引用的子文档：${refsOf(worker).join(', ') || '无'}`)
+
+  const allRefs = [...new Set([...refs, ...refsOf(admin), ...refsOf(worker)])].sort()
   const bodies = {}
-  for (const name of refs) {
+  for (const name of allRefs) {
     const body = await readFile(join(skillsDir, 'reference', name), 'utf8')
     assert.ok(body.trim().length > 400, `${name} 内容过少，疑似空壳`)
     bodies[name] = body
   }
 
-  // 3) 被搬走的分支细节确实落到了子文档（防止主文件删了、子文档没接住）
+  // 3) 被搬走的规则确实落到了子文档（防止主文件删了、子文档没接住）
   for (const marker of ['resume', 'requeue', 'send_message', 'taskStaleMinutes']) {
     assert.ok(bodies['loop-recovery.md'].includes(marker), `loop-recovery.md 缺少 ${marker}`)
   }
@@ -3561,8 +3576,29 @@ async function testSkillDocs() {
   for (const marker of ['TASK_NOTIFY', '--tick-check', 'DISPATCH']) {
     assert.ok(bodies['loop-notify.md'].includes(marker), `loop-notify.md 缺少 ${marker}`)
   }
+  for (const marker of ['TEST_CMD', 'FAIL_NOT_RED', 'FAIL_UNPARSED', 'RED_GREEN_AMBIGUOUS', 'UNVERIFIABLE', 'flakyProbe', '默认通过：否']) {
+    assert.ok(bodies['acceptance.md'].includes(marker), `acceptance.md 缺少机器验收判据：${marker}`)
+  }
+  // 代码里的 HOLD 列表是唯一来源：文档必须逐条覆盖，避免 accept.js 加了标记、文档没跟上。
+  for (const marker of HOLD_MARKERS) {
+    assert.ok(bodies['acceptance.md'].includes(marker), `acceptance.md 缺少 HOLD 标记：${marker}`)
+  }
+  for (const marker of ['需求方确认', '超时默认通过', 'externalCheck', '开工提交']) {
+    assert.ok(bodies['admin-delivery.md'].includes(marker), `admin-delivery.md 缺少 ${marker}`)
+  }
+  for (const marker of ['安全 High', '安全 Critical', '只录不做', 'DERIVED']) {
+    assert.ok(bodies['worker-derived.md'].includes(marker), `worker-derived.md 缺少 ${marker}`)
+  }
 
-  // 4) npm 发布清单覆盖新文件（skills/*.md 不含子目录，必须显式加 skills/reference/*.md）
+  // 4) 去重：完整 HOLD 标记列表只允许出现在 acceptance.md；其它文档只能引用，不能各写一份。
+  const holdMarkers = ['⚠ 高风险区域改动', '⚠ 测试有改动', '⚠ flaky 测试', '⚠ 遗留未修 High/Critical', '⚠ 任务定义派发后被改动', '⚠ 外部验证', '⚠ 机器无法核对', '默认通过：否']
+  const fullLists = []
+  for (const [name, body] of Object.entries({ ...bodies, 'task-admin.md': admin, 'task-worker.md': worker, 'task-loop.md': main })) {
+    if (holdMarkers.filter(marker => body.includes(marker)).length >= 6) fullLists.push(name)
+  }
+  assert.deepEqual(fullLists, ['acceptance.md'], `完整 HOLD 标记列表只应留在 acceptance.md，实际出现在：${fullLists.join(', ')}`)
+
+  // 5) npm 发布清单覆盖新文件（skills/*.md 不含子目录，必须显式加 skills/reference/*.md）
   const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
   const covered = (rel) => (pkg.files || []).some((entry) => {
     const star = entry.lastIndexOf('*')
@@ -3571,15 +3607,15 @@ async function testSkillDocs() {
     const rest = rel.slice(prefix.length)
     return rel.startsWith(prefix) && Boolean(rest) && !rest.includes('/')
   })
-  for (const name of refs) {
+  for (const name of allRefs) {
     const rel = `skills/reference/${name}`
     assert.ok(covered(rel), `package.json files[] 未覆盖 ${rel}`)
   }
 
-  // 5) 两个 README 都给了子文档入口
+  // 6) 两个 README 都给了子文档入口
   for (const readme of ['README.md', 'README.zh-CN.md']) {
     const text = await readFile(join(root, readme), 'utf8')
-    for (const name of refs) {
+    for (const name of allRefs) {
       assert.ok(text.includes(`skills/reference/${name}`), `${readme} 未提到 skills/reference/${name}`)
     }
   }
@@ -3777,7 +3813,7 @@ async function main() {  const tests = [
     ['backlog 转义幂等：反斜杠 / 竖线备注连写 5 轮不涨；超单格 / 超体积 / 单次暴涨拒绝写入并点名任务；超大文件下 status / stop 不抛异常', testBacklogEscapeGuards],
     ['上下文丢失再定向：系统提示一行指引 + task_status 恢复锚点（任务 / phase / nonce / 已交付数）', testContextRecoveryAnchor],
     ['writeText 原子写：成功内容完整 / 失败原文件不变且临时文件不残留 / 连续与并发写不泄漏', testWriteTextAtomic],
-    ['skill 文档：主文件 ≤8KB 且含主干，子文档按需引用、打包清单与 README 覆盖', testSkillDocs],
+    ['skill 文档：主干体积上限、按需子文档、共享判据只留一份、打包与 README 覆盖', testSkillDocs],
     ['市场素材：screenshots.json 指向的文件都存在、GIF ≤8MB', testMarketAssets],
   ]
   for (const [name, fn] of tests) {

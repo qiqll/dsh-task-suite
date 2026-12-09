@@ -11,7 +11,7 @@
 [![DSH plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-a78bfa)](https://github.com/qiqll/dsh-task-suite)
 [![awesome-dsh-plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
 
-[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.2.8](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.2.8)
+[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.3.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.3.0)
 
 A port of Claude's `task-*` workflow to DeepSeek Harness: a Markdown task pool, a state machine, a lead session that schedules instead of coding, background workers with fresh context, machine acceptance, and a read-only live dashboard.
 
@@ -206,7 +206,7 @@ pending → in progress → awaiting verification → done
 
 At most one task is "in progress" at a time; P0 can interrupt (the old task records a checkpoint).
 
-The scheduler skill is split so the common path stays small: `skills/task-loop.md` keeps only the dispatch trunk (start / tick dispatch / acceptance loop / halt / stop), while the rarely used branches live in on-demand references — `skills/reference/loop-recovery.md` (checkpoint recovery, `resume` / `requeue` / re-dispatch), `skills/reference/loop-watchdog.md` (stale timeout, watchdog, verify-due), and `skills/reference/loop-notify.md` (notifications, heartbeat reminder template, `run.log` events). The main file links to them and loads a branch only when it is hit.
+The skills are split so the common path stays small. `skills/task-loop.md` keeps only the dispatch trunk (start / tick dispatch / acceptance loop / halt / stop); rarely used branches live in on-demand references — `skills/reference/loop-recovery.md` (checkpoint recovery, `resume` / `requeue` / re-dispatch), `skills/reference/loop-watchdog.md` (stale timeout, watchdog, verify-due), `skills/reference/loop-notify.md` (notifications, heartbeat template, `run.log` events), and `skills/reference/acceptance.md` (canonical machine-acceptance rules: `TEST_CMD`, red-green, weakening, flaky, HOLD). `skills/task-admin.md` keeps only the hot path and links to `skills/reference/admin-delivery.md` (close methods, verify-due ordering, external check, archive evidence) plus `acceptance.md`; `skills/task-worker.md` links to `acceptance.md` and `skills/reference/worker-derived.md` (derived tasks, unfixed High/Critical). A main file loads a branch only when it is hit.
 
 ## Tools
 

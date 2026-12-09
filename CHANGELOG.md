@@ -2,6 +2,24 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## 1.3.0 — 2026-12-09
+
+第一个里程碑：**给 skill 上下文做减法，不改状态机。**
+
+三份主 skill 从 35.2KB 降到 26.7KB（−24%）。更关键的是「什么时候读」：手动录入 / 挑任务 / 确认打回只加载 `task-admin` 的热路径（17.5KB → 10.6KB，−39%）；worker 正常交付只加载 `task-worker` 的契约（10.6KB → 8.9KB，−16%），并且不再默认 `task_show` 整份简报；`task-loop` 保持 7.2KB 不变。只有真的遇到 `TEST_CMD` 边界、红转绿、flaky、改弱审计或关闭归档时，才展开对应子文档。
+
+同一套验收规则不再各写一份。`skills/reference/acceptance.md` 成为机器判据的唯一来源（`TEST_CMD`、闸门、verdict、红转绿、改弱、flaky、HOLD），`admin-delivery.md` 收关闭方式 / 到期 / 外部验证 / 归档证据，`worker-derived.md` 收衍生任务与修不掉的 High/Critical。顺带把 `⚠ 任务定义派发后被改动` 补进 HOLD 列表——此前 `task-admin` / `task-loop` 的散文副本漏了它，正是「同一规则多份副本会漂移」的实例。
+
+`selftest` 新增三组文档结构断言：主文件体积上限、子文档按需引用、完整 HOLD 列表只允许出现在 `acceptance.md`。
+
+### Changed
+
+- **`task-admin` 17.5KB → 10.6KB**：状态机、录入、挑任务、答复路由等热路径保留；交付判据、三种关闭方式、到期预告、外部验证、归档证据移到 `skills/reference/acceptance.md` 与 `skills/reference/admin-delivery.md`，主文件只留一行指针。门禁改成「与 worker Step 4 相同」，不再维护第二份步骤清单。
+- **`task-worker` 10.6KB → 8.9KB**：`TEST_CMD` 的完整边界、红转绿失败 id 归属、改弱审计、衍生任务安全例外分别移到 `acceptance.md` / `worker-derived.md`；主文件保留正常交付必须知道的格式、禁令和报告模板。Step 1 不再默认 `task_show`，验收标准以派发时冻结的 prompt 为准，只有需要依赖 / 衍生来源 / 待决策 / 断点时才读整份简报。
+- **`task-loop` 7.2KB**：只把验收闸门与 HOLD 判据改成指向 `acceptance.md`，主干 action 与体积上限不变。
+- **共享判据集中**：`TEST_CMD` 规则从 3 处副本收敛为 `acceptance.md` §1 + 主文件一句格式摘要；高风险领域清单只留在 `task-worker`；完整 HOLD 列表只留在 `acceptance.md`，`task-admin` / `task-loop` / `loop-watchdog` 只引用。
+- **文档**：两个 README 的 skill 拆分说明同步新子文档；`selftest` 的 `testSkillDocs` 覆盖主文件体积上限、子文档非空、引用关系、打包清单与 README 入口。
+
 ## 1.2.8 — 2026-12-08
 
 市场卡片终于有动图了。

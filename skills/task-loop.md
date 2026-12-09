@@ -11,6 +11,7 @@
 - 断点恢复 / `resume` / `requeue` / 重派 / 中断续做 / 回滚 → [reference/loop-recovery.md](reference/loop-recovery.md)
 - 硬超时 / 看门狗（IDLE、SPIN、自动停） / 待验证超时 → [reference/loop-watchdog.md](reference/loop-watchdog.md)
 - 系统通知 / 心跳模板 / `run.log` 事件 → [reference/loop-notify.md](reference/loop-notify.md)
+- `TEST_CMD` / 红转绿 / 测试改弱 / flaky / 不可验证 / HOLD 判据 → [reference/acceptance.md](reference/acceptance.md)
 
 ## A. 启动
 
@@ -44,7 +45,7 @@
 ## C. 验收（worker 完成通知到达时）
 
 1. 找 `=== TASK-AUTO REPORT ===` … `=== END REPORT ===`；没有 → 已结束按 **FAILED（无报告）**，仍在跑则等。
-2. `task_accept report=<原文> definition_hash=<派发时的>`。闸门：nonce、定义指纹（被改则恢复原定义并挂待决策）、提交归属、越界 / 遗留文件、基线重跑、测试改弱（未在 `TEST_CHANGES` 说明的退回）、高风险路径（依赖段与 lock）。**不信 worker 自报结果**；指纹不从 worker 能改的文件取，没传按进程内冻结副本兜底，重启过则拒绝。
+2. `task_accept report=<原文> definition_hash=<派发时的>`。闸门：nonce、定义指纹、提交归属、越界 / 遗留文件、基线重跑、测试改弱、高风险路径；**不信 worker 自报结果**，指纹不从 worker 能改的文件取。判据 → [acceptance](reference/acceptance.md)。
    全过可能**直接归档**：只改测试（规则 a），或 P2/P3 且备注含 `验收方式：自动` 且验收标准来自 backlog（规则 b）；否则进「待验证」，note 写 `待验证起` 与 `怎么验`。
 3. 按返回 `action`：
 

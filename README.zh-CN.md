@@ -11,7 +11,7 @@
 [![DSH plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-a78bfa)](https://github.com/qiqll/dsh-task-suite)
 [![awesome-dsh-plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
 
-[**介绍页**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [插件市场](https://awesome-dsh-plugin.com) · [Release 1.2.8](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.2.8)
+[**介绍页**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [插件市场](https://awesome-dsh-plugin.com) · [Release 1.3.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.3.0)
 
 把 Claude 的 `task-*` 任务体系移植到 DeepSeek Harness：一份 Markdown 任务池、一套状态机、主会话调度、后台 worker、机器验收，以及一个只读的可视化面板。
 
@@ -205,7 +205,7 @@ git 仓库里 `task_init` 会把 `.dsh/tasks/` 加入 `.gitignore`；非 git 目
 
 同一时刻只允许一个「进行中」；P0 可中断（旧任务记断点）。
 
-调度 skill 拆成主干 + 按需子文档，常用路径尽量短：`skills/task-loop.md` 只留调度主干（启动 / tick 派发 / 验收回路 / halt / stop），不常走的分支放在按需文档里 —— `skills/reference/loop-recovery.md`（断点恢复、`resume` / `requeue` / 重派）、`skills/reference/loop-watchdog.md`（硬超时、看门狗、待验证超时）、`skills/reference/loop-notify.md`（通知、心跳提醒模板、`run.log` 事件）。主文件只给链接，命中分支才展开。
+skill 拆成主干 + 按需子文档，常用路径尽量短。`skills/task-loop.md` 只留调度主干（启动 / tick 派发 / 验收回路 / halt / stop），不常走的分支放在按需文档里 —— `skills/reference/loop-recovery.md`（断点恢复、`resume` / `requeue` / 重派）、`skills/reference/loop-watchdog.md`（硬超时、看门狗、待验证超时）、`skills/reference/loop-notify.md`（通知、心跳提醒模板、`run.log` 事件）、`skills/reference/acceptance.md`（机器验收判据：`TEST_CMD`、红转绿、改弱、flaky、HOLD）。`skills/task-admin.md` 只留热路径，交付 / 关闭细节链到 `skills/reference/admin-delivery.md`（关闭方式、到期预告、外部验证、归档证据）与 `acceptance.md`；`skills/task-worker.md` 链到 `acceptance.md` 与 `skills/reference/worker-derived.md`（衍生任务、修不掉的 High/Critical）。主文件只给链接，命中分支才展开。
 
 ## 工具
 
