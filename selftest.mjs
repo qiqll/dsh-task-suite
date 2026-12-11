@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert'
 import { access } from 'node:fs/promises'
-import { runProcess, gitText, shellQuote, cell, splitRow, writeText } from './lib/util.js'
+import { runProcess, gitText, shellQuote, cell, splitRow, writeText, readTailLines, mapLimit } from './lib/util.js'
 import { STATUS, renderBacklog } from './lib/markdown.js'
 import { TaskStore, normalizeConfig } from './lib/store.js'
 import { PROMPT_SECTION } from './index.js'
@@ -1412,8 +1412,8 @@ const FLAKY_CASE = 'tests/flaky.test.js::flaky_case'
 const FLAKY_FAIL = `echo "FAILED ${FLAKY_CASE}"\nexit 1`
 
 /**
- * T-040 flaky 探针：交付版本 ±1 次失败、基线全绿 → FLAKY（failures 为空、flaky 列出用例），
- * 且交付 / 基线各重跑 flakyProbe 次、重跑不改工作区、基线临时工作区清理干净。
+ * T-040 flaky 探针：交付版本 ±1 次失败、基线全绿 → FLAKY（failures 为空、flaky 列出用例）。
+ * 交付侧第一次重跑就绿时，所有 fresh 失败都已确定是 flaky，不再跑基线重跑与后续轮次。
  */
 async function testFlakyProbeClassifies() {
   const leftover = await tmpLeftovers('dsh-ts-base-')
@@ -1431,12 +1431,12 @@ async function testFlakyProbeClassifies() {
   assert.equal(res.verdict, 'FLAKY', JSON.stringify(res))
   assert.deepEqual(res.failures, [])
   assert.deepEqual(res.flaky, [FLAKY_CASE])
-  // flakyProbe 默认 2：交付 1 + 2 次；基线 1 + 2 次（基线在同一个 worktree 里重跑，不重建）。
-  assert.equal(await runnerCount(delivery), 3, '交付应跑 1 + flakyProbe 次')
-  assert.equal(await runnerCount(baseline), 3, '基线应跑 1 + flakyProbe 次')
+  // 交付侧第一次重跑即绿：所有失败键已 flaky，提前收敛，不再跑基线重跑。
+  assert.equal(await runnerCount(delivery), 2, '交付侧第一次重跑绿后应停止')
+  assert.equal(await runnerCount(baseline), 1, '所有失败键已 flaky 时不再重跑基线')
   // 重跑带 BASE_ENV（PYTHONDONTWRITEBYTECODE=1），首轮保持原环境。
   const envs = (await readFile(envLog, 'utf8')).trim().split('\n')
-  assert.deepEqual(envs.slice(1), ['PYTHONDONTWRITEBYTECODE=1', 'PYTHONDONTWRITEBYTECODE=1'], '重跑必须用 BASE_ENV')
+  assert.deepEqual(envs.slice(1), ['PYTHONDONTWRITEBYTECODE=1'], '重跑必须用 BASE_ENV')
   // 重跑不修改工作区：计数写在仓库外，git status 必须干净。
   assert.equal((await gitText(dir, ['status', '--porcelain'])).trim(), '', '重跑不得修改工作区')
   assert.deepEqual(await leftover(), [], '基线临时工作区必须清理干净')
@@ -3809,6 +3809,38 @@ async function testWriteTextAtomic() {
   }
 }
 
+/** 1.5.0 性能工具：末尾行反向读取 / 有界并发 map 的语义与边界。 */
+async function testTailAndConcurrency() {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-ts-tail-'))
+  try {
+    const file = join(dir, 'run.log')
+    const lines = Array.from({ length: 500 }, (_, i) => `line-${i}-${'x'.repeat(200)}`)
+    await writeFile(file, `${lines.join('\n')}\n`)
+    assert.deepEqual(await readTailLines(file, 3), lines.slice(-3))
+    assert.deepEqual(await readTailLines(file, 1000), lines)
+    assert.deepEqual(await readTailLines(file, 0), [])
+    // 无末尾换行 / 跨 64KB 块边界 / 文件不存在。
+    await writeFile(file, 'a\nb\nc')
+    assert.deepEqual(await readTailLines(file, 2), ['b', 'c'])
+    assert.deepEqual(await readTailLines(join(dir, 'missing.log'), 2), [])
+
+    let active = 0
+    let maxActive = 0
+    const out = await mapLimit([1, 2, 3, 4, 5], 2, async n => {
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      await new Promise(resolve => setTimeout(resolve, 10))
+      active -= 1
+      return n * 2
+    })
+    assert.deepEqual(out, [2, 4, 6, 8, 10])
+    assert.equal(maxActive, 2, '有界并发必须同时跑满但不超限')
+    assert.deepEqual(await mapLimit([], 4, () => { throw new Error('不应调用') }), [])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
 async function main() {  const tests = [
     ['backlog store + add + parse', testBacklogStore],
     ['verify tests + weakening audit', testVerifyAndWeakening],
@@ -3876,6 +3908,7 @@ async function main() {  const tests = [
     ['backlog 转义幂等：反斜杠 / 竖线备注连写 5 轮不涨；超单格 / 超体积 / 单次暴涨拒绝写入并点名任务；超大文件下 status / stop 不抛异常', testBacklogEscapeGuards],
     ['上下文丢失再定向：系统提示一行指引 + task_status 恢复锚点（任务 / phase / nonce / 已交付数）', testContextRecoveryAnchor],
     ['writeText 原子写：成功内容完整 / 失败原文件不变且临时文件不残留 / 连续与并发写不泄漏', testWriteTextAtomic],
+    ['性能工具：run.log 末尾行反向读取 / 有界并发 map 的语义与边界', testTailAndConcurrency],
     ['skill 文档：主干体积上限、按需子文档、共享判据只留一份、打包与 README 覆盖', testSkillDocs],
     ['市场素材：screenshots.json 指向的文件都存在、GIF ≤8MB', testMarketAssets],
   ]

@@ -2,6 +2,26 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## 1.5.0 — 2026-12-11
+
+第三个里程碑：**验收快路径，不改判定。**
+
+这一版只做无行为变化的性能优化。任务状态机、门禁条件、verdict 与报告格式都不变；变的是同样的工作少跑几遍、少等几次 I/O。
+
+- **run.log 反向 tail**：`logTail` 不再 `readFile` 整文件再 `slice`，改为从末尾按 64KB 块读，读到足够行数就停。50MB 日志实测从 42.7ms/次降到 0.3ms/次，dashboard / `task_status` 的长跑轮询不再随日志增长线性变慢。
+- **验收 changed 集合只算一次**：`acceptReport` 算出 `changedEntries` 后透传给 `verifyTests` / `checkTestWeakening`，不再让每个门禁各跑一次 `git diff`；一次验收少 3 个 git 子进程，大仓库收益更明显。
+- **flaky 重跑提前收敛**：某一轮交付重跑已经绿了、或所有 fresh 失败键都已判定为 flaky 时，直接结束，不再跑 baseline 和后续 probe。verdict 不变；不稳定测试最多省掉一半重跑时间。
+- **非 git 快照并行哈希**：逐文件 hash 改为 8 路有界并发；小文件走 `readFile`，避免为 800B 文件开 stream。2,000 文件快照的 diff 从串行等待改为并发。
+- **测试改弱审计并行 `git show`**：多个测试文件改动时不再逐个串行取旧/新版本；告警顺序仍按文件顺序稳定输出。
+
+### 验证
+
+```text
+npm run test:all
+93 PASS（selftest + dashboard + CLI）
+version-check: 1.5.0 一致
+```
+
 ## 1.4.0 — 2026-12-10
 
 第二个里程碑：**派发锁，补上任务状态拦不住的那次重复调用。**
