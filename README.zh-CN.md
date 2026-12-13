@@ -11,7 +11,7 @@
 [![DSH plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-a78bfa)](https://github.com/qiqll/dsh-task-suite)
 [![awesome-dsh-plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
 
-[**介绍页**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [插件市场](https://awesome-dsh-plugin.com) · [Release 1.5.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.5.0)
+[**介绍页**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [插件市场](https://awesome-dsh-plugin.com) · [Release 1.6.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.6.0)
 
 把 Claude 的 `task-*` 任务体系移植到 DeepSeek Harness：一份 Markdown 任务池、一套状态机、主会话调度、后台 worker、机器验收，以及一个只读的可视化面板。
 
@@ -312,6 +312,9 @@ BRIEF:
 | `maxDerivedPerParent` | `3` | 单任务衍生上限 |
 | `maxDerivedDepth` | `2` | 衍生层级上限 |
 | `requireCleanTree` | `false` | 派发前检查工作区：`true` 时有未提交改动就挂「待决策」不派发（默认只在 tick 文本里提醒） |
+| `heartbeatGate` | `true` | 在 `agent/pre-step` 拦带标记的定时心跳：`NOOP` 不进模型直接丢弃，`ACT` 放行，worker 正常时在 `heartbeatWarmMin` 内放行一次 `WARM` |
+| `heartbeatWarmMin` | `60` | 派发后多少分钟内允许一次 `WARM` 心跳保温调度员缓存；`0` 关闭 |
+| `idleStopMin` | `120` | 循环空闲多少分钟后 `tick-check` 返回 `ACT`「该停机」；`0` 关闭 |
 | `mode` | `auto` | `auto` / `git` / `file`；强制文件模式可让 git 仓库也走快照 |
 | `snapshotIgnore` | `[]` | 额外排除的相对路径或 `*` glob |
 | `snapshotMaxBytes` | `536870912` | 单次快照体积上限（512MB） |
@@ -327,9 +330,10 @@ BRIEF:
 
 - 状态目录是 `.dsh/tasks/`（DSH 独立运行态），不是 `.claude/`。
 - 调度用 DSH 的 `subagent` 工具；没有内置心跳/cron，长循环可用
-  `schedule_create` 定时提醒。提醒里跑 `dsh-task --tick-check`：它只输出一行 `NOOP`
-  （无事可做，回一个点即可）或 `ACT:<原因>`（worker 待验收 / inbox 未合并 / 待验证到期 /
-  看门狗告警 / 循环未运行…），只有 `ACT` 才需要加载 skill `task-loop`。
+  `schedule_create` 定时提醒。`skills/reference/loop-notify.md` 的模板第一行是
+  `[[dsh-task-suite:heartbeat]]`，循环运行期间建议每 4 分钟一次。插件在 `agent/pre-step`
+  先跑 `dsh-task --tick-check`：`NOOP` 直接丢弃（不产生模型请求），`ACT` 放行，worker 正常时
+  放行一次 `WARM` 保温缓存；不带标记的心跳不拦，仍按原方式进入模型。
 - 机器验收在原 `verify_tests.sh` / `check_test_weakening.sh` 的基础上重写为
   Node 实现，判定口径保持一致。
 - 提供只读 Web 面板；`backlog.md` 仍是任务池的唯一事实来源。

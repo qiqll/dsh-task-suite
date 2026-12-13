@@ -74,7 +74,7 @@
 - `task_loop action=stop reason=…`：写 STOP、`session.active=false`、记 STOP。
 - 总结：交付列表、待决策（问题+选项）、阻塞、待验证数、失败留存 `refs/task-failed/*`。
 - STOP 保留到下次 `action=start`。
-- 心跳：`schedule_create` 投提醒、停机 `schedule_delete`；prompt 与 `dsh-task --tick-check` 见 notify。
+- 心跳：`schedule_create` 每 4 分钟投提醒（prompt 带 `[[dsh-task-suite:heartbeat]]` 标记），停机 `schedule_delete`；NOOP 由插件在 `agent/pre-step` 预判丢弃，模板与保温 / 空闲停机口径见 notify。
 
 ## F. 运行时
 

@@ -2,6 +2,26 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## 1.6.0 — 2026-12-13
+
+第四个里程碑：**心跳闸门，把 NOOP 拦在模型之外。**
+
+Claude Code 版用 `prompt.submit` 钩子先把心跳跑一遍 `tick.sh`，`NOOP` 直接丢掉；DSH 没有这个钩子，但 `agent/pre-step` 瀑布事件可以返回 `{ kind: 'reject' }`，在模型请求前丢弃这一批输入。现在带标记的定时心跳走同一条快路径。
+
+- **`agent/pre-step` 心跳闸门**：整批都是带 `[[dsh-task-suite:heartbeat]]` 标记的 `schedule` 消息时，先跑只读的 `tick-check`；`NOOP` 直接 `reject`，不产生模型请求，也不把心跳写进对话。`ACT` 原样放行。
+- **WARM 保温**：worker 正在跑且看门狗正常、开工未满 `heartbeatWarmMin`（默认 60 分钟）时，`NOOP` 也放行一次，让调度员上下文保持热缓存；模型跑完 tick-check 看到 `NOOP`，回一个点即可。派发 60 分钟后不再保温，避免替长跑 worker 白付缓存费。
+- **只拦该拦的**：人打的心跳、其它不带标记的 `schedule`、混了用户消息 / worker 通知的批次、`step > 1` 的回合中投递一律放行；任务池不存在、`tick-check` 失败或超时也放行（fail-open），不改变原有调度。
+- **空闲停机**：循环还在跑、但没有 current / inbox / 可派发任务 / 到期待验证，且距最后一次活动超过 `idleStopMin`（默认 120 分钟，`0` 关闭）时，`tick-check` 返回 `ACT:…该停机`；下一次心跳由调度员收尾并删掉日程。
+- **文档与模板**：`skills/reference/loop-notify.md` 改为 4 分钟心跳模板（低于 5 分钟缓存寿命），第一行带标记；`README` / `README.zh-CN.md` 的配置表补 `heartbeatGate` / `heartbeatWarmMin` / `idleStopMin`。
+
+### 验证
+
+```text
+npm run test:all
+95 PASS（selftest + dashboard + CLI）
+version-check: 1.6.0 一致
+```
+
 ## 1.5.0 — 2026-12-11
 
 第三个里程碑：**验收快路径，不改判定。**

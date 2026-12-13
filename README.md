@@ -11,7 +11,7 @@
 [![DSH plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-a78bfa)](https://github.com/qiqll/dsh-task-suite)
 [![awesome-dsh-plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
 
-[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.5.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.5.0)
+[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.6.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.6.0)
 
 A port of Claude's `task-*` workflow to DeepSeek Harness: a Markdown task pool, a state machine, a lead session that schedules instead of coding, background workers with fresh context, machine acceptance, and a read-only live dashboard.
 
@@ -313,6 +313,9 @@ Override in `cordis.patch.yml` under `config`:
 | `maxDerivedPerParent` | `3` | Derived tasks per parent |
 | `maxDerivedDepth` | `2` | Derived depth limit |
 | `requireCleanTree` | `false` | Pre-dispatch check: `true` hangs the picked task as “needs decision” instead of dispatching when the git tree has uncommitted changes (default only warns in the tick text) |
+| `heartbeatGate` | `true` | Gate marked scheduled heartbeats in `agent/pre-step`: `NOOP` is dropped before the model, `ACT` passes, and a healthy worker gets one `WARM` inside `heartbeatWarmMin` |
+| `heartbeatWarmMin` | `60` | Minutes after dispatch during which a `NOOP` heartbeat passes as `WARM` to keep the dispatcher cache hot; `0` disables |
+| `idleStopMin` | `120` | Minutes of loop inactivity before `tick-check` returns `ACT` “stop”; `0` disables |
 | `mode` | `auto` | `auto` / `git` / `file`; force `file` to use snapshots even in a git repo |
 | `snapshotIgnore` | `[]` | Extra relative paths or `*` globs to exclude |
 | `snapshotMaxBytes` | `536870912` | Snapshot size cap (512 MB) |
@@ -328,9 +331,11 @@ Override in `cordis.patch.yml` under `config`:
 
 - The state directory is `.dsh/tasks/` (DSH runtime state), not `.claude/`.
 - Scheduling uses DSH's `subagent` tool; there is no built-in heartbeat/cron, so long loops can use
-  `schedule_create` as a reminder. Have the reminder run `dsh-task --tick-check`: it prints one line,
-  `NOOP` (nothing to do — reply with a single dot) or `ACT:<reason>` (worker delivered / inbox pending /
-  verify due / watchdog alert / loop not running), and only `ACT` needs the `task-loop` skill loaded.
+  `schedule_create` as a reminder. The template in `skills/reference/loop-notify.md` starts with
+  `[[dsh-task-suite:heartbeat]]` and is meant to run every 4 minutes while the loop is running. The
+  plugin's `agent/pre-step` gate runs `dsh-task --tick-check` before the model: `NOOP` is dropped
+  (no model request), `ACT` passes, and a healthy worker gets one `WARM` to keep the cache hot.
+  Without the marker the heartbeat is not gated and enters the model as before.
 - Machine acceptance is a Node rewrite of the original `verify_tests.sh` / `check_test_weakening.sh`, with the same verdicts.
 - Adds a read-only Web panel; `backlog.md` remains the single source of truth.
 

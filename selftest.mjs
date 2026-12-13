@@ -13,6 +13,7 @@ import { acceptReport } from './lib/accept.js'
 import { verifyTests, checkTestWeakening, parseFailures } from './lib/verify.js'
 import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog, watchdogThresholds, watchdogAdvisory, timeoutSummary } from './lib/loop.js'
 import { tickCheck } from './lib/tickcheck.js'
+import { heartbeatDecision, isTaskHeartbeat, registerHeartbeatGate, HEARTBEAT_MARKER } from './lib/heartbeat.js'
 import { currentWork } from './lib/tasks.js'
 import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState, HOLD_MARKERS } from './lib/verifyflow.js'
 import { createTools } from './lib/tools.js'
@@ -3841,6 +3842,108 @@ async function testTailAndConcurrency() {
   }
 }
 
+/** 1.6.0 心跳闸门：只拦整批带标记的 schedule；NOOP 丢弃、ACT 放行、worker 正常时 WARM。 */
+async function testHeartbeatGate() {
+  const scheduled = text => ({ source: { kind: 'schedule' }, content: [{ type: 'text', text }] })
+  const composer = text => ({ source: { kind: 'composer' }, content: [{ type: 'text', text }] })
+  const marker = `${HEARTBEAT_MARKER}\n运行 dsh-task --tick-check`
+  const dir = await makePlainDir()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+
+  assert.equal(isTaskHeartbeat([scheduled(marker)]), true)
+  assert.equal(isTaskHeartbeat([scheduled('other job')]), false)
+  assert.equal(isTaskHeartbeat([composer(marker)]), false)
+  assert.equal(isTaskHeartbeat([scheduled(marker), composer('hi')]), false)
+  assert.equal(isTaskHeartbeat([]), false)
+
+  // 空池：tick-check NOOP → 丢弃。
+  let decision = await heartbeatDecision({ store, messages: [scheduled(marker)], step: 1 })
+  assert.equal(decision.action, 'drop', JSON.stringify(decision))
+
+  // 人打的同款文字 / 其它 schedule / 回合中投递：放行。
+  assert.equal((await heartbeatDecision({ store, messages: [composer(marker)], step: 1 })).action, 'pass')
+  assert.equal((await heartbeatDecision({ store, messages: [scheduled('other')], step: 1 })).action, 'pass')
+  assert.equal((await heartbeatDecision({ store, messages: [scheduled(marker)], step: 2 })).action, 'pass')
+
+  // 没有任务池：不能吞掉输入。
+  const empty = await mkdtemp(join(tmpdir(), 'dsh-ts-no-pool-'))
+  try {
+    const noPool = new TaskStore(empty, { stateDir: '.dsh/tasks' })
+    assert.equal((await heartbeatDecision({ store: noPool, messages: [scheduled(marker)], step: 1 })).action, 'pass')
+  } finally {
+    await rm(empty, { recursive: true, force: true })
+  }
+
+  // 有可派发任务：ACT → 放行给调度员。
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '心跳闸门放行', priority: 'P2', module: 'loop', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  decision = await heartbeatDecision({ store, messages: [scheduled(marker)], step: 1 })
+  assert.equal(decision.action, 'pass', JSON.stringify(decision))
+  assert.match(decision.reason, /act/)
+
+  // worker 正常在跑：NOOP 但仍在保温窗口 → WARM；超过窗口 → 丢弃。
+  const warmDir = await makePlainDir()
+  const warmStore = new TaskStore(warmDir, { stateDir: '.dsh/tasks' })
+  await warmStore.init()
+  await writeFile(warmStore.currentPath, JSON.stringify({ task: 'T-001', phase: 'running', started: Date.now() }))
+  decision = await heartbeatDecision({ store: warmStore, messages: [scheduled(marker)], step: 1 })
+  assert.equal(decision.action, 'warm', JSON.stringify(decision))
+  await writeFile(warmStore.currentPath, JSON.stringify({ task: 'T-001', phase: 'running', started: Date.now() - 2 * 3600000 }))
+  // 让看门狗看到「输出仍在增长」：否则 2 小时无输出会被判 IDLE，tick-check 的 ACT 会先放行。
+  await warmStore.log('T-001 | TEST | recent output')
+  decision = await heartbeatDecision({ store: warmStore, messages: [scheduled(marker)], step: 1 })
+  assert.equal(decision.action, 'drop', JSON.stringify(decision))
+
+  // pre-step 接线：drop → reject；非心跳 → next()。
+  const gateDir = await makePlainDir()
+  const gateStore = new TaskStore(gateDir, { stateDir: '.dsh/tasks' })
+  await gateStore.init()
+  const handlers = []
+  const ctx = {
+    on(name, fn) { handlers.push([name, fn]); return () => {} },
+    effect(fn) { fn(); return () => {} },
+  }
+  registerHeartbeatGate(ctx, {})
+  assert.equal(handlers[0][0], 'agent/pre-step')
+  const next = async () => ({ kind: 'enter', messages: [] })
+  const payload = { agent: { session: { header: { cwd: gateDir } } }, step: 1, messages: [scheduled(marker)] }
+  assert.deepEqual(await handlers[0][1](payload, next), { kind: 'reject' })
+  assert.deepEqual(await handlers[0][1]({ ...payload, messages: [composer(marker)] }, next), { kind: 'enter', messages: [] })
+  assert.equal(normalizeConfig({ heartbeatGate: false }).heartbeatGate, false)
+
+  await rm(dir, { recursive: true, force: true })
+  await rm(gateDir, { recursive: true, force: true })
+  await rm(warmDir, { recursive: true, force: true })
+}
+
+/** 1.6.0 空闲停机：循环空闲超过 idleStopMin 时 tick-check 返回 ACT:stop；0 关闭。 */
+async function testIdleStop() {
+  const dir = await makePlainDir()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  await startLoop({ store, config: { defaultMaxTasks: 5, defaultMaxHours: 8, maxNoprog: 3 }, max: 5, hours: 8 })
+  await rm(store.runLogPath, { force: true })
+  const session = await store.readSession()
+  session.run_started = Date.now() - 150 * 60000
+  await store.writeSession(session)
+
+  const res = await tickCheck({ store, config: { idleStopMin: 120 }, nowMs: Date.now() })
+  assert.equal(res.action, 'ACT', JSON.stringify(res))
+  assert.match(res.text, /空闲 150 分钟.*该停机/)
+
+  const off = await tickCheck({ store, config: { idleStopMin: 0 }, nowMs: Date.now() })
+  assert.equal(off.action, 'NOOP', JSON.stringify(off))
+
+  assert.equal(normalizeConfig({}).idleStopMin, 120)
+  assert.equal(normalizeConfig({ idleStopMin: 0 }).idleStopMin, 0)
+  assert.equal(normalizeConfig({ idleStopMin: 1441 }).idleStopMin, 120)
+  assert.equal(normalizeConfig({ idleStopMin: -1 }).idleStopMin, 120)
+
+  await rm(dir, { recursive: true, force: true })
+}
+
 async function main() {  const tests = [
     ['backlog store + add + parse', testBacklogStore],
     ['verify tests + weakening audit', testVerifyAndWeakening],
@@ -3891,6 +3994,8 @@ async function main() {  const tests = [
     ['看门狗：nudge→建议停止 宽限 watchdogNudgeGraceMin 可配置（默认 40）', testWatchdogNudgeGrace],
     ['tick-check：worker 在跑 / 看门狗正常 → NOOP；交付 / inbox / 待验证到期 / 看门狗告警 → ACT', testTickCheck],
     ['tick-check CLI：一行输出、退出码 0、无任务池 NOOP', testTickCheckCli],
+    ['心跳闸门：NOOP 丢弃 / ACT 放行 / worker 正常 WARM / pre-step 接线', testHeartbeatGate],
+    ['空闲停机：超过 idleStopMin 返回 ACT:stop，0 关闭', testIdleStop],
     ['run.log 事件：DISPATCH / WATCHDOG / DECIDED / REJECTED / ROLLBACK', testRunLogEvents],
     ['定义指纹：派发返回 / run.log 带 definition_hash，验收不传参按派发时指纹兜底', testDispatchDefinitionHash],
     ['答复路由：中文「通过」归档 / 过期通过跳过 / 进行中不被打回 / 归档重开', testDecisionRouting],

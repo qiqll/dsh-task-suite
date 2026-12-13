@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { createTools } from './lib/tools.js'
 import { buildDashboard, resolveDashboardCwd } from './lib/dashboard.js'
 import { dispatchLeaseReason, noteSubagentStarted } from './lib/dispatchlock.js'
+import { registerHeartbeatGate } from './lib/heartbeat.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SKILLS_DIR = join(HERE, 'skills')
@@ -88,6 +89,9 @@ export function apply(ctx, config) {
   if (typeof ctx.on === 'function') {
     ctx.effect(() => ctx.on('subagent/start', () => noteSubagentStarted()), 'dsh-task-suite: subagent start observer')
   }
+
+  // 心跳闸门：NOOP 心跳在模型请求前丢掉；ACT 放行；worker 正常时放行 WARM。
+  registerHeartbeatGate(ctx, config)
 
   for (const descriptor of SKILL_DESCRIPTORS) {
     const content = readFileSync(join(SKILLS_DIR, descriptor.file), 'utf8')
