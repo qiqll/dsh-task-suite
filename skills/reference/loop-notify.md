@@ -45,6 +45,7 @@ DSH 没有内建 cron。需要无人值守时用 `schedule_create` 投递提醒�
 - `--tick-check` 纯读、只输出一行 `NOOP` 或 `ACT:<原因>`，绝大多数心跳不必加载 skill、也不读一堆状态，只花几十个 token。
 - `ACT` 的原因按调度顺序给出：停机条件（STOP / 交付上限 / 时长 / 无进展）、inbox 未合并、worker 已交付待验收 / 已验收待收尾 / 被叫停、看门狗告警 / 硬超时、待验证到期、有待派发任务、循环未运行、循环空闲超过 `idleStopMin`。
 - 看到 `ACT` 就按 `task-loop` 的「一轮 tick」走：`task_loop action=tick`（循环没启动则先 `start`）。`ACT` 里出现「空闲 … 该停机」时按 `task-loop` 的停机收尾，并 `schedule_delete` 心跳。
+- **观测**：每次被判定都会在 `auto/heartbeat.log` 记一行 `时间 | DROP/WARM/ACT/ERROR | 原因`（不记 prompt）；`task_status` 末尾汇总最近 24h 的计数与最后一次判定，调 `heartbeatWarmMin` / 查漏拦时先看这里。`task_loop start` 返回带心跳创建参数，`stop` 返回带 `schedule_delete` 收尾提示。
 
 ## 4. run.log 事件
 

@@ -19,6 +19,7 @@
 2. git 任务：`git branch --show-current`，非 `main`/`master` 且非 detached 才继续；主分支只提醒「本工作区独占，建议切工作分支」，不擅自切；非 git 目录提示「文件快照模式」。
 3. 未初始化 → `task_init`。
 4. `task_loop action=start max=<默认10> hours=<默认8>`：重置会话、清 STOP。
+   - 返回里带 `heartbeat`（240 秒、prompt 带 `[[dsh-task-suite:heartbeat]]`）：用 `schedule_create` 建一次；没有心跳时 worker 长跑不会自动醒，同一循环别重复建。
 5. 已有 `auto/current.json` 按 `phase`：`running` 等通知（勿重派）、`review_pending` 自己复审、`halted` 问继续还是放回、`accepted` 直接 tick。
 6. 告诉需求方：**循环期间本工作区归循环独占**，要并行另开 worktree。
 

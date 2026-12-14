@@ -2,6 +2,26 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## 1.7.0 — 2026-12-14
+
+小步升级：**让心跳闸门看得见，也让 start / stop 不再漏建、漏删日程。**
+
+1.6.0 把 NOOP 挡在模型外，但闸门是静默的：不知道丢了多少、保温了几次、有没有异常；`task_loop start` 也不提心跳，容易跑成「没有心跳的长循环」，`stop` 后又可能留下继续唤醒的日程。
+
+- **闸门观测**：每次被判定写一行 `auto/heartbeat.log`：`时间 | DROP/WARM/ACT/ERROR | 原因`，不记 prompt 正文。`task_status` 末尾汇总最近 24h 的 DROP / WARM / ACT / ERROR 计数与最后一次判定；验收 / 调 `heartbeatWarmMin` 时先看这里。
+- **start 提示**：`task_loop action=start` 的返回新增 `heartbeat` 数据与可直接照抄的 `schedule_create` 参数（240 秒、带 `[[dsh-task-suite:heartbeat]]` 标记），并说明同一循环只建一个。
+- **stop 提示**：`task_loop action=stop` 的返回追加 `schedule_delete` 收尾提醒，避免停机后日程继续唤醒。
+- **文档**：`task-loop` 启动步骤补建心跳；`loop-notify` 补日志 / `task_status` 观测口径；两个 README 同步。
+- **没做**：调度员归属 / 多会话互斥留到下一版；这一版不改变闸门判定与状态机。
+
+### 验证
+
+```text
+npm run test:all
+96 PASS（selftest + dashboard + CLI）
+version-check: 1.7.0 一致
+```
+
 ## 1.6.0 — 2026-12-13
 
 第四个里程碑：**心跳闸门，把 NOOP 拦在模型之外。**

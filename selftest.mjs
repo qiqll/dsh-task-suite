@@ -13,7 +13,7 @@ import { acceptReport } from './lib/accept.js'
 import { verifyTests, checkTestWeakening, parseFailures } from './lib/verify.js'
 import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog, watchdogThresholds, watchdogAdvisory, timeoutSummary } from './lib/loop.js'
 import { tickCheck } from './lib/tickcheck.js'
-import { heartbeatDecision, isTaskHeartbeat, registerHeartbeatGate, HEARTBEAT_MARKER } from './lib/heartbeat.js'
+import { heartbeatDecision, isTaskHeartbeat, registerHeartbeatGate, HEARTBEAT_MARKER, recordHeartbeat, heartbeatStats } from './lib/heartbeat.js'
 import { currentWork } from './lib/tasks.js'
 import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState, HOLD_MARKERS } from './lib/verifyflow.js'
 import { createTools } from './lib/tools.js'
@@ -3913,9 +3913,44 @@ async function testHeartbeatGate() {
   assert.deepEqual(await handlers[0][1]({ ...payload, messages: [composer(marker)] }, next), { kind: 'enter', messages: [] })
   assert.equal(normalizeConfig({ heartbeatGate: false }).heartbeatGate, false)
 
+  // 闸门观测：真实判定会落一行，统计能按动作聚合。
+  assert.match(await readFile(gateStore.heartbeatLogPath, 'utf8'), /\| DROP \|/)
+  let stats = await heartbeatStats(gateStore)
+  assert.deepEqual({ total: stats.total, drop: stats.drop, warm: stats.warm, act: stats.act, error: stats.error }, { total: 1, drop: 1, warm: 0, act: 0, error: 0 })
+  await recordHeartbeat(gateStore, { action: 'warm', reason: 'worker' })
+  await recordHeartbeat(gateStore, { action: 'pass', reason: 'act', detail: 'ACT:待验证到期' })
+  await recordHeartbeat(gateStore, { action: 'pass', reason: 'tick-check-failed' })
+  stats = await heartbeatStats(gateStore)
+  assert.deepEqual({ total: stats.total, drop: stats.drop, warm: stats.warm, act: stats.act, error: stats.error }, { total: 4, drop: 1, warm: 1, act: 1, error: 1 })
+  assert.equal(stats.last.action, 'ERROR')
+
   await rm(dir, { recursive: true, force: true })
   await rm(gateDir, { recursive: true, force: true })
   await rm(warmDir, { recursive: true, force: true })
+}
+
+/** 1.7.0 心跳 start/stop 提示 + task_status 的 24h 观测。 */
+async function testHeartbeatLifecycleHints() {
+  const dir = await makePlainDir()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const tools = createTools({ workingDirectory: { ensure: async () => dir } }, {})
+  const loop = tools.find(t => t.name === 'task_loop')
+  const started = await loop.execute({ action: 'start', max: 3, hours: 2 }, {})
+  assert.match(started.text, /schedule_create/)
+  assert.match(started.text, /240/)
+  assert.ok(started.text.includes(HEARTBEAT_MARKER))
+  assert.equal(started.data.heartbeat.every_seconds, 240)
+  const stopped = await loop.execute({ action: 'stop', reason: 'test' }, {})
+  assert.match(stopped.text, /schedule_delete/)
+
+  await recordHeartbeat(store, { action: 'drop', reason: 'NOOP' })
+  const status = await tools.find(t => t.name === 'task_status').execute({}, {})
+  assert.match(status.text, /心跳闸门（24h）/)
+  assert.match(status.text, /DROP 1/)
+  assert.equal(status.data.heartbeat.drop, 1)
+
+  await rm(dir, { recursive: true, force: true })
 }
 
 /** 1.6.0 空闲停机：循环空闲超过 idleStopMin 时 tick-check 返回 ACT:stop；0 关闭。 */
@@ -3995,6 +4030,7 @@ async function main() {  const tests = [
     ['tick-check：worker 在跑 / 看门狗正常 → NOOP；交付 / inbox / 待验证到期 / 看门狗告警 → ACT', testTickCheck],
     ['tick-check CLI：一行输出、退出码 0、无任务池 NOOP', testTickCheckCli],
     ['心跳闸门：NOOP 丢弃 / ACT 放行 / worker 正常 WARM / pre-step 接线', testHeartbeatGate],
+    ['心跳观测：闸门落日志 / 24h 计数 / start-stop 提示 / task_status 展示', testHeartbeatLifecycleHints],
     ['空闲停机：超过 idleStopMin 返回 ACT:stop，0 关闭', testIdleStop],
     ['run.log 事件：DISPATCH / WATCHDOG / DECIDED / REJECTED / ROLLBACK', testRunLogEvents],
     ['定义指纹：派发返回 / run.log 带 definition_hash，验收不传参按派发时指纹兜底', testDispatchDefinitionHash],

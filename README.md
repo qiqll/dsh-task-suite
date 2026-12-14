@@ -11,7 +11,7 @@
 [![DSH plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-a78bfa)](https://github.com/qiqll/dsh-task-suite)
 [![awesome-dsh-plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
 
-[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.6.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.6.0)
+[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.7.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.7.0)
 
 A port of Claude's `task-*` workflow to DeepSeek Harness: a Markdown task pool, a state machine, a lead session that schedules instead of coding, background workers with fresh context, machine acceptance, and a read-only live dashboard.
 
@@ -336,6 +336,9 @@ Override in `cordis.patch.yml` under `config`:
   plugin's `agent/pre-step` gate runs `dsh-task --tick-check` before the model: `NOOP` is dropped
   (no model request), `ACT` passes, and a healthy worker gets one `WARM` to keep the cache hot.
   Without the marker the heartbeat is not gated and enters the model as before.
+  `task_loop start` returns the exact `schedule_create` arguments; `stop` reminds you to
+  `schedule_delete`. Each judged beat is appended to `auto/heartbeat.log`, and `task_status`
+  shows the last 24h drop / warm / act / error counts.
 - Machine acceptance is a Node rewrite of the original `verify_tests.sh` / `check_test_weakening.sh`, with the same verdicts.
 - Adds a read-only Web panel; `backlog.md` remains the single source of truth.
 
