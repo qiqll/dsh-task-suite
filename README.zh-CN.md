@@ -11,7 +11,7 @@
 [![DSH plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-a78bfa)](https://github.com/qiqll/dsh-task-suite)
 [![awesome-dsh-plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
 
-[**介绍页**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [插件市场](https://awesome-dsh-plugin.com) · [Release 1.7.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.7.0)
+[**介绍页**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [插件市场](https://awesome-dsh-plugin.com) · [Release 1.8.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.8.0)
 
 把 Claude 的 `task-*` 任务体系移植到 DeepSeek Harness：一份 Markdown 任务池、一套状态机、主会话调度、后台 worker、机器验收，以及一个只读的可视化面板。
 
@@ -168,6 +168,12 @@ task_loop action=tick        # 派下一个
 停机：`task_loop action=stop reason="..."`；中途叫停：先 `interrupt_agent` 再
 `task_loop action=halt`（保留提交，不回滚）。叫停后继续用 `action=resume`
 （同一任务带断点重派），放回队列用 `action=requeue`。
+
+**一个工作区只有一个调度员**：`start` 把发起会话记为 `owner_session`；另一个会话再 `start`
+会得到 `pending`，不会重置循环，它的 `tick` / `stop` / `halt` 也会被拒。停机后、或 owner 已超过
+`hours` 预算，另一个会话可以 `start` 接管；确认原会话已经失联（崩溃 / 被关掉）时，用
+`start force=true` 显式接管并记 `TAKEOVER`，不要在对方还活着时用。1.7 的旧 session 没有 owner，
+下一次 `start` 直接认领，升级不会把自己锁在外面。
 
 派发前 `tick` 会检查 git 工作区：有未提交改动时在返回文本里提醒 —— 这些改动在 worker 开工前就存在，
 容易被当成本任务的改动、或让测试基线失真。开启 `requireCleanTree: true` 后改为把待派发任务挂
@@ -331,11 +337,13 @@ BRIEF:
 - 状态目录是 `.dsh/tasks/`（DSH 独立运行态），不是 `.claude/`。
 - 调度用 DSH 的 `subagent` 工具；没有内置心跳/cron，长循环可用
   `schedule_create` 定时提醒。`skills/reference/loop-notify.md` 的模板第一行是
-  `[[dsh-task-suite:heartbeat]]`，循环运行期间建议每 4 分钟一次。插件在 `agent/pre-step`
-  先跑 `dsh-task --tick-check`：`NOOP` 直接丢弃（不产生模型请求），`ACT` 放行，worker 正常时
-  放行一次 `WARM` 保温缓存；不带标记的心跳不拦，仍按原方式进入模型。
-  `task_loop start` 的返回带 `schedule_create` 参数，`stop` 返回里提醒 `schedule_delete`；
-  每次判定写入 `auto/heartbeat.log`，`task_status` 汇总最近 24h 的 DROP / WARM / ACT / ERROR 计数。
+  `[[dsh-task-suite:heartbeat]]` + JSON `{"cwd": "...", "owner": "..."}`，循环运行期间建议每 4
+  分钟一次。`agent/pre-step` 的 payload 没有 agent / cwd，闸门从这一行读任务池路径；先跑
+  `dsh-task --tick-check`：`NOOP` 直接丢弃（不产生模型请求），`ACT` 放行，worker 正常时放行一次
+  `WARM` 保温缓存。没有 `cwd` 的 1.7 旧模板会 fail-open，需要重建日程；不带标记的心跳不拦，仍按
+  原方式进入模型。`task_loop start` 的返回带 `schedule_create` 参数，`stop` 返回里提醒
+  `schedule_delete`；每次判定写入 `auto/heartbeat.log`，`task_status` 汇总最近 24h 的
+  DROP / WARM / ACT / ERROR 计数。
 - 机器验收在原 `verify_tests.sh` / `check_test_weakening.sh` 的基础上重写为
   Node 实现，判定口径保持一致。
 - 提供只读 Web 面板；`backlog.md` 仍是任务池的唯一事实来源。

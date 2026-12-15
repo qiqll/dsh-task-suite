@@ -2,6 +2,26 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## 1.8.0 — 2026-12-15
+
+小步升级：**一个工作区只认一个调度员；心跳闸门也终于拿到真正的任务池路径。**
+
+1.6 / 1.7 的闸门有一个只在真实 DSH 里才会暴露的问题：`agent/pre-step` 的 payload 只有 `messages / turn / step / signal`，没有 agent，也没有 cwd。旧实现退回 `process.cwd()`，GUI 启动时通常不是工作区，于是所有心跳都 fail-open。这一版把 cwd 写进心跳 prompt 本身，闸门不再猜。
+
+- **调度员归属**：`session.json` 新增 `owner_session` / `owner_started`；`task_loop action=start` 用 `exec.agent.id` 记录 owner。另一个会话再 start 时返回 `pending`，不改写 session、不创建心跳；非 owner 的 `tick` / `stop` / `halt` / `resume` / `requeue` 直接拒绝。停机后、或 owner 已超过 `hours` 预算，另一个会话可以 start 接管；确认原会话失联时可 `start force=true` 显式接管并记 `TAKEOVER`。1.7 的旧 session 没有 owner，首次 start 会认领当前会话，不会锁死。`run.log` 记 `OWNER` 行，`task_status` 显示调度员。
+- **闸门拿到 cwd**：`task_loop start` 生成的心跳 prompt 第一行改为
+  `[[dsh-task-suite:heartbeat]] {"cwd":"/abs/project","owner":"sess-..."}`；闸门从标记行读 cwd，找不到 cwd 的旧模板仍然 fail-open。owner 与当前 session 不一致的日程不替它判定，避免跨会话误丢。
+- **文档**：`task-loop` 补 owner / pending 口径；`loop-notify` 的心跳模板改为带 cwd / owner 的 JSON 行，并说明旧模板要重建；两个 README 同步。
+- **没做**：并行 worker、模型分级、`/task:reflect` 仍未开始。
+
+### 验证
+
+```text
+npm run test:all
+97 PASS（selftest + dashboard + CLI）
+version-check: 1.8.0 一致
+```
+
 ## 1.7.0 — 2026-12-14
 
 小步升级：**让心跳闸门看得见，也让 start / stop 不再漏建、漏删日程。**

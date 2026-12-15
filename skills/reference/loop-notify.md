@@ -30,18 +30,20 @@
 
 DSH 没有内建 cron。需要无人值守时用 `schedule_create` 投递提醒，循环运行期间建议每 **4 分钟**（低于 5 分钟的 prompt 缓存寿命），停机时 `schedule_delete`；没有日程也可以完全靠 worker 完成通知驱动。
 
-提醒的 prompt **第一行必须是标记**，后面才是正文：
+提醒的 prompt **第一行必须是标记 + 上下文 JSON**，后面才是正文：
 
 ```text
-[[dsh-task-suite:heartbeat]]
+[[dsh-task-suite:heartbeat]] {"cwd":"/abs/path/to/project","owner":"sess-..."}
 运行 `dsh-task --tick-check`；输出 `ACT` 才加载 skill `task-loop` 继续，否则只回一个点。
 ```
+
+`task_loop start` 会返回可直接照抄的这一行（含当前任务池根和调度员会话 id），优先用它，不要手写错 cwd。`cwd` 必须是绝对路径；闸门靠它定位任务池，因为 `agent/pre-step` 的 payload 没有 agent / cwd。1.7 的旧模板只有标记、没有 JSON，会 fail-open —— 升级后重建一次日程。
 
 - **闸门**：整批都是带标记的定时消息时，插件在 `agent/pre-step` 先跑 `tick-check`：
   - `NOOP` → 直接丢弃，不产生模型请求；模型根本看不到这条提醒，所以不需要回点。
   - `ACT` → 原样放行，按下面第 3 条走。
   - worker 正在跑且看门狗正常、开工未满 `heartbeatWarmMin`（默认 60 分钟）→ 放行一次 WARM，让上下文缓存保持热着；模型跑完 tick-check 看到 `NOOP`，回一个点即可。
-  - 人打的心跳、其它 schedule、混了用户消息 / worker 通知的批次、`step > 1` 的回合中投递都不拦；任务池不存在或判定失败也放行（fail-open）。
+  - 人打的心跳、其它 schedule、混了用户消息 / worker 通知的批次、`step > 1` 的回合中投递都不拦；没有 cwd、任务池不存在或判定失败也放行（fail-open）。JSON 里的 owner 与当前 session owner 不一致时，不替别的调度员判定。
 - `--tick-check` 纯读、只输出一行 `NOOP` 或 `ACT:<原因>`，绝大多数心跳不必加载 skill、也不读一堆状态，只花几十个 token。
 - `ACT` 的原因按调度顺序给出：停机条件（STOP / 交付上限 / 时长 / 无进展）、inbox 未合并、worker 已交付待验收 / 已验收待收尾 / 被叫停、看门狗告警 / 硬超时、待验证到期、有待派发任务、循环未运行、循环空闲超过 `idleStopMin`。
 - 看到 `ACT` 就按 `task-loop` 的「一轮 tick」走：`task_loop action=tick`（循环没启动则先 `start`）。`ACT` 里出现「空闲 … 该停机」时按 `task-loop` 的停机收尾，并 `schedule_delete` 心跳。

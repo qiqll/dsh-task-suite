@@ -11,7 +11,7 @@
 [![DSH plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-a78bfa)](https://github.com/qiqll/dsh-task-suite)
 [![awesome-dsh-plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
 
-[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.7.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.7.0)
+[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.8.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.8.0)
 
 A port of Claude's `task-*` workflow to DeepSeek Harness: a Markdown task pool, a state machine, a lead session that schedules instead of coding, background workers with fresh context, machine acceptance, and a read-only live dashboard.
 
@@ -168,6 +168,13 @@ task_loop action=tick        # dispatch the next one
 Stopping: `task_loop action=stop reason="..."`. Interrupting mid-flight: `interrupt_agent` first, then
 `task_loop action=halt` (keeps commits, no rollback). Continue with `action=resume`
 (re-dispatch the same task from its checkpoint) or `action=requeue` to put it back.
+
+One workspace has one dispatcher. `start` records the calling session as `owner_session`; another
+session gets `pending` instead of resetting the loop, and its `tick` / `stop` / `halt` calls are
+rejected. After `stop`, or once the owner is past its `hours` budget, another session can `start` and
+take over. If the owner session is confirmed dead (crash / closed), `start force=true` takes over
+explicitly and logs `TAKEOVER`; do not use it while the other session is alive. A 1.7 session with no
+owner is claimed by the next `start`, so upgrading does not lock you out.
 
 Before dispatching, `tick` checks the git tree and reminds you about uncommitted changes: they exist
 before the worker starts, so they easily get counted as the worker's changes or skew the test baseline.
@@ -332,10 +339,12 @@ Override in `cordis.patch.yml` under `config`:
 - The state directory is `.dsh/tasks/` (DSH runtime state), not `.claude/`.
 - Scheduling uses DSH's `subagent` tool; there is no built-in heartbeat/cron, so long loops can use
   `schedule_create` as a reminder. The template in `skills/reference/loop-notify.md` starts with
-  `[[dsh-task-suite:heartbeat]]` and is meant to run every 4 minutes while the loop is running. The
-  plugin's `agent/pre-step` gate runs `dsh-task --tick-check` before the model: `NOOP` is dropped
-  (no model request), `ACT` passes, and a healthy worker gets one `WARM` to keep the cache hot.
-  Without the marker the heartbeat is not gated and enters the model as before.
+  `[[dsh-task-suite:heartbeat]]` plus a JSON `{"cwd": "...", "owner": "..."}` payload and is meant to
+  run every 4 minutes while the loop is running. `agent/pre-step` has no agent/cwd, so the gate reads
+  the task-pool path from this line. The gate runs `dsh-task --tick-check` before the model: `NOOP` is
+  dropped (no model request), `ACT` passes, and a healthy worker gets one `WARM` to keep the cache hot.
+  A marker without `cwd` (a 1.7 template) fails open; recreate the schedule so the gate can see the
+  workspace. Without the marker the heartbeat is not gated and enters the model as before.
   `task_loop start` returns the exact `schedule_create` arguments; `stop` reminds you to
   `schedule_delete`. Each judged beat is appended to `auto/heartbeat.log`, and `task_status`
   shows the last 24h drop / warm / act / error counts.

@@ -3846,10 +3846,11 @@ async function testTailAndConcurrency() {
 async function testHeartbeatGate() {
   const scheduled = text => ({ source: { kind: 'schedule' }, content: [{ type: 'text', text }] })
   const composer = text => ({ source: { kind: 'composer' }, content: [{ type: 'text', text }] })
-  const marker = `${HEARTBEAT_MARKER}\n运行 dsh-task --tick-check`
+  const promptFor = (cwd, owner = 'sess-1') => `${HEARTBEAT_MARKER} ${JSON.stringify({ cwd, owner })}\n运行 dsh-task --tick-check`
   const dir = await makePlainDir()
   const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
   await store.init()
+  const marker = promptFor(dir)
 
   assert.equal(isTaskHeartbeat([scheduled(marker)]), true)
   assert.equal(isTaskHeartbeat([scheduled('other job')]), false)
@@ -3908,25 +3909,98 @@ async function testHeartbeatGate() {
   registerHeartbeatGate(ctx, {})
   assert.equal(handlers[0][0], 'agent/pre-step')
   const next = async () => ({ kind: 'enter', messages: [] })
-  const payload = { agent: { session: { header: { cwd: gateDir } } }, step: 1, messages: [scheduled(marker)] }
+  const payload = { step: 1, messages: [scheduled(promptFor(gateDir))] }
   assert.deepEqual(await handlers[0][1](payload, next), { kind: 'reject' })
-  assert.deepEqual(await handlers[0][1]({ ...payload, messages: [composer(marker)] }, next), { kind: 'enter', messages: [] })
+  // 1.7.0 及更早的静态模板只有标记、没有 cwd：没有 cwd 就必须 fail-open，不能猜进程目录。
+  assert.deepEqual(await handlers[0][1]({ ...payload, messages: [scheduled(`${HEARTBEAT_MARKER}\n运行 dsh-task --tick-check`)] }, next), { kind: 'enter', messages: [] })
+  assert.deepEqual(await handlers[0][1]({ ...payload, messages: [composer(promptFor(gateDir))] }, next), { kind: 'enter', messages: [] })
+  // 另一个调度员会话的旧日程：owner 对不上 → 不替它判、不写日志。
+  await gateStore.writeSession({ active: true, owner_session: 'sess-A' })
+  assert.deepEqual(await handlers[0][1]({ ...payload, messages: [scheduled(promptFor(gateDir, 'sess-B'))] }, next), { kind: 'enter', messages: [] })
+  assert.deepEqual(await handlers[0][1]({ ...payload, messages: [scheduled(promptFor(gateDir, 'sess-A'))] }, next), { kind: 'reject' })
   assert.equal(normalizeConfig({ heartbeatGate: false }).heartbeatGate, false)
 
   // 闸门观测：真实判定会落一行，统计能按动作聚合。
   assert.match(await readFile(gateStore.heartbeatLogPath, 'utf8'), /\| DROP \|/)
   let stats = await heartbeatStats(gateStore)
-  assert.deepEqual({ total: stats.total, drop: stats.drop, warm: stats.warm, act: stats.act, error: stats.error }, { total: 1, drop: 1, warm: 0, act: 0, error: 0 })
+  assert.deepEqual({ total: stats.total, drop: stats.drop, warm: stats.warm, act: stats.act, error: stats.error }, { total: 2, drop: 2, warm: 0, act: 0, error: 0 })
   await recordHeartbeat(gateStore, { action: 'warm', reason: 'worker' })
   await recordHeartbeat(gateStore, { action: 'pass', reason: 'act', detail: 'ACT:待验证到期' })
   await recordHeartbeat(gateStore, { action: 'pass', reason: 'tick-check-failed' })
   stats = await heartbeatStats(gateStore)
-  assert.deepEqual({ total: stats.total, drop: stats.drop, warm: stats.warm, act: stats.act, error: stats.error }, { total: 4, drop: 1, warm: 1, act: 1, error: 1 })
+  assert.deepEqual({ total: stats.total, drop: stats.drop, warm: stats.warm, act: stats.act, error: stats.error }, { total: 5, drop: 2, warm: 1, act: 1, error: 1 })
   assert.equal(stats.last.action, 'ERROR')
 
   await rm(dir, { recursive: true, force: true })
   await rm(gateDir, { recursive: true, force: true })
   await rm(warmDir, { recursive: true, force: true })
+}
+
+/** 1.8.0 调度员归属：同一工作区一个 owner；异会话拒绝、旧 session 兼容、超预算可接管。 */
+async function testLoopOwnership() {
+  const dir = await makePlainDir()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const tools = createTools({ workingDirectory: { ensure: async () => dir } }, {})
+  const loop = tools.find(t => t.name === 'task_loop')
+  const execA = { agent: { id: 'sess-A' } }
+  const execB = { agent: { id: 'sess-B' } }
+
+  const a = await loop.execute({ action: 'start', max: 2, hours: 2 }, execA)
+  assert.equal(a.data.pending, false)
+  assert.equal(a.data.session.owner_session, 'sess-A')
+  assert.match(a.text, /调度员 sess-A/)
+  assert.match(await readFile(store.runLogPath, 'utf8'), /OWNER \| sess-A \|/)
+
+  // 另一个会话 start：不写状态、不创建心跳，原 owner 不变。
+  const ownerStarted = (await store.readSession()).owner_started
+  const b = await loop.execute({ action: 'start', max: 2, hours: 2 }, execB)
+  assert.equal(b.data.pending, true)
+  assert.equal(b.data.owner, 'sess-A')
+  assert.match(b.text, /另一个调度员会话/)
+  assert.equal((await store.readSession()).owner_session, 'sess-A')
+  assert.equal((await store.readSession()).owner_started, ownerStarted)
+
+  // 非 owner 的 tick / stop 被拒；owner 自己可以。
+  const tickB = await loop.execute({ action: 'tick' }, execB)
+  assert.equal(tickB.data.blocked, true)
+  assert.match(tickB.text, /不是 owner/)
+  const stopB = await loop.execute({ action: 'stop', reason: 'hijack' }, execB)
+  assert.equal(stopB.data.blocked, true)
+  const statusB = await tools.find(t => t.name === 'task_status').execute({}, execB)
+  assert.match(statusB.text, /调度员 sess-A/)
+  const stopA = await loop.execute({ action: 'stop', reason: 'done' }, execA)
+  assert.equal(stopA.data.blocked, undefined)
+
+  // 停机后换会话 start 可以接管。
+  const b2 = await loop.execute({ action: 'start', max: 2, hours: 2 }, execB)
+  assert.equal(b2.data.pending, false)
+  assert.equal(b2.data.session.owner_session, 'sess-B')
+
+  // 1.7 旧 session 没有 owner：不锁死，start 时认领当前会话。
+  await store.writeSession({ active: true, run_started: Date.now(), max: 2, hours: 2, done: 0, noprog: 0 })
+  const legacy = await loop.execute({ action: 'start', max: 2, hours: 2 }, execA)
+  assert.equal(legacy.data.pending, false)
+  assert.equal(legacy.data.session.owner_session, 'sess-A')
+
+  // 同一 owner 重启：允许。
+  const again = await loop.execute({ action: 'start', max: 2, hours: 2 }, execA)
+  assert.equal(again.data.pending, false)
+  assert.equal(again.data.session.owner_session, 'sess-A')
+
+  // owner 已超过 hours 预算：另一个会话可以接管，不必等原会话 stop。
+  await store.writeSession({ active: true, run_started: Date.now() - 3 * 3600000, max: 2, hours: 2, done: 0, noprog: 0, owner_session: 'sess-A' })
+  const takeover = await loop.execute({ action: 'start', max: 2, hours: 2 }, execB)
+  assert.equal(takeover.data.pending, false)
+  assert.equal(takeover.data.session.owner_session, 'sess-B')
+
+  // 原会话确认失联：force 可显式接管，并留 TAKEOVER 记录。
+  const forced = await loop.execute({ action: 'start', max: 2, hours: 2, force: true }, execA)
+  assert.equal(forced.data.pending, false)
+  assert.equal(forced.data.session.owner_session, 'sess-A')
+  assert.match(await readFile(store.runLogPath, 'utf8'), /TAKEOVER \| sess-B -> sess-A \| force=1/)
+
+  await rm(dir, { recursive: true, force: true })
 }
 
 /** 1.7.0 心跳 start/stop 提示 + task_status 的 24h 观测。 */
@@ -3936,12 +4010,16 @@ async function testHeartbeatLifecycleHints() {
   await store.init()
   const tools = createTools({ workingDirectory: { ensure: async () => dir } }, {})
   const loop = tools.find(t => t.name === 'task_loop')
-  const started = await loop.execute({ action: 'start', max: 3, hours: 2 }, {})
+  const sessionExec = { agent: { id: 'sess-owner' } }
+  const started = await loop.execute({ action: 'start', max: 3, hours: 2 }, sessionExec)
   assert.match(started.text, /schedule_create/)
   assert.match(started.text, /240/)
   assert.ok(started.text.includes(HEARTBEAT_MARKER))
   assert.equal(started.data.heartbeat.every_seconds, 240)
-  const stopped = await loop.execute({ action: 'stop', reason: 'test' }, {})
+  assert.equal(started.data.session.owner_session, 'sess-owner')
+  assert.ok(started.data.heartbeat.prompt.includes(JSON.stringify(dir)))
+  assert.match(started.data.heartbeat.prompt, /"owner":"sess-owner"/)
+  const stopped = await loop.execute({ action: 'stop', reason: 'test' }, sessionExec)
   assert.match(stopped.text, /schedule_delete/)
 
   await recordHeartbeat(store, { action: 'drop', reason: 'NOOP' })
@@ -4031,6 +4109,7 @@ async function main() {  const tests = [
     ['tick-check CLI：一行输出、退出码 0、无任务池 NOOP', testTickCheckCli],
     ['心跳闸门：NOOP 丢弃 / ACT 放行 / worker 正常 WARM / pre-step 接线', testHeartbeatGate],
     ['心跳观测：闸门落日志 / 24h 计数 / start-stop 提示 / task_status 展示', testHeartbeatLifecycleHints],
+    ['调度员归属：异会话 start/tick/stop 被拒，停机后可接管，旧 session 兼容，超预算可接管', testLoopOwnership],
     ['空闲停机：超过 idleStopMin 返回 ACT:stop，0 关闭', testIdleStop],
     ['run.log 事件：DISPATCH / WATCHDOG / DECIDED / REJECTED / ROLLBACK', testRunLogEvents],
     ['定义指纹：派发返回 / run.log 带 definition_hash，验收不传参按派发时指纹兜底', testDispatchDefinitionHash],

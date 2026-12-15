@@ -18,8 +18,9 @@
 1. `task_status` 看进行中、待决策、待验证、阻塞、inbox。
 2. git 任务：`git branch --show-current`，非 `main`/`master` 且非 detached 才继续；主分支只提醒「本工作区独占，建议切工作分支」，不擅自切；非 git 目录提示「文件快照模式」。
 3. 未初始化 → `task_init`。
-4. `task_loop action=start max=<默认10> hours=<默认8>`：重置会话、清 STOP。
-   - 返回里带 `heartbeat`（240 秒、prompt 带 `[[dsh-task-suite:heartbeat]]`）：用 `schedule_create` 建一次；没有心跳时 worker 长跑不会自动醒，同一循环别重复建。
+4. `task_loop action=start max=<默认10> hours=<默认8>`：重置会话、清 STOP，并记当前会话为 `owner_session`。
+   - 返回 `heartbeat`（240 秒；prompt 第一行含 `[[dsh-task-suite:heartbeat]]` + JSON cwd/owner）：照抄用 `schedule_create` 建一次，cwd 不能改；没心跳 worker 长跑不会醒，同一循环别重复。
+   - 返回 `pending`：别的调度员还在跑；别 tick / 建心跳。让它 stop 或等预算结束；确认它失联才 `start force=true`。
 5. 已有 `auto/current.json` 按 `phase`：`running` 等通知（勿重派）、`review_pending` 自己复审、`halted` 问继续还是放回、`accepted` 直接 tick。
 6. 告诉需求方：**循环期间本工作区归循环独占**，要并行另开 worktree。
 
@@ -75,7 +76,7 @@
 - `task_loop action=stop reason=…`：写 STOP、`session.active=false`、记 STOP。
 - 总结：交付列表、待决策（问题+选项）、阻塞、待验证数、失败留存 `refs/task-failed/*`。
 - STOP 保留到下次 `action=start`。
-- 心跳：`schedule_create` 每 4 分钟投提醒（prompt 带 `[[dsh-task-suite:heartbeat]]` 标记），停机 `schedule_delete`；NOOP 由插件在 `agent/pre-step` 预判丢弃，模板与保温 / 空闲停机口径见 notify。
+- 心跳：`schedule_create` 每 4 分钟投提醒（第一行含标记 + JSON cwd/owner），停机 `schedule_delete`；NOOP 由 `agent/pre-step` 预判丢弃。没有 cwd 的 1.7 旧日程会 fail-open，重建；细则见 notify。
 
 ## F. 运行时
 
