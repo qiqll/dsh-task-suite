@@ -90,7 +90,7 @@ export function apply(ctx, config) {
     ctx.effect(() => ctx.on('subagent/start', () => noteSubagentStarted()), 'dsh-task-suite: subagent start observer')
   }
 
-  // 心跳闸门：NOOP 心跳在模型请求前丢掉；ACT 放行；worker 正常时放行 WARM。
+  // 心跳闸门：NOOP 丢弃；WARM / ACT 复用判定改写提示，不重跑 tick-check。
   registerHeartbeatGate(ctx, config)
 
   for (const descriptor of SKILL_DESCRIPTORS) {

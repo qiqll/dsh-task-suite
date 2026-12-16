@@ -11,7 +11,7 @@
 [![DSH plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-a78bfa)](https://github.com/qiqll/dsh-task-suite)
 [![awesome-dsh-plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
 
-[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.8.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.8.0)
+[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.9.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.9.0)
 
 A port of Claude's `task-*` workflow to DeepSeek Harness: a Markdown task pool, a state machine, a lead session that schedules instead of coding, background workers with fresh context, machine acceptance, and a read-only live dashboard.
 
@@ -343,6 +343,8 @@ Override in `cordis.patch.yml` under `config`:
   run every 4 minutes while the loop is running. `agent/pre-step` has no agent/cwd, so the gate reads
   the task-pool path from this line. The gate runs `dsh-task --tick-check` before the model: `NOOP` is
   dropped (no model request), `ACT` passes, and a healthy worker gets one `WARM` to keep the cache hot.
+  On `WARM` / `ACT` the gate rewrites the heartbeat with the verdict, so the model does not run
+  `tick-check` a second time; the runtime context is retained.
   A marker without `cwd` (a 1.7 template) fails open; recreate the schedule so the gate can see the
   workspace. Without the marker the heartbeat is not gated and enters the model as before.
   `task_loop start` returns the exact `schedule_create` arguments; `stop` reminds you to

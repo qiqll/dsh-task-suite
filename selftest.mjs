@@ -4003,6 +4003,54 @@ async function testLoopOwnership() {
   await rm(dir, { recursive: true, force: true })
 }
 
+/** 1.9.0 闸门判定复用：WARM / ACT 直接改写提示，模型不再重跑 tick-check；上下文保留。 */
+async function testHeartbeatVerdictReuse() {
+  const dir = await makePlainDir()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const scheduled = text => ({ source: { kind: 'schedule' }, content: [{ type: 'text', text }] })
+  const prompt = `${HEARTBEAT_MARKER} ${JSON.stringify({ cwd: dir, owner: 'sess-1' })}\n运行 dsh-task --tick-check`
+  const contextMessage = { source: { kind: 'runtime' }, content: [{ type: 'text', text: 'CTX' }] }
+  const echo = payload => async () => ({ kind: 'enter', messages: [...payload.messages, contextMessage] })
+  const handlers = []
+  registerHeartbeatGate({
+    on(name, fn) { handlers.push([name, fn]); return () => {} },
+    effect(fn) { fn(); return () => {} },
+  }, {})
+  const handler = handlers[0][1]
+
+  // worker 在跑且正常：WARM 直接改成「只回点」，不再把 tick-check 交给模型。
+  await writeFile(store.currentPath, JSON.stringify({ task: 'T-001', phase: 'running', started: Date.now() }))
+  const warmPayload = { step: 1, messages: [scheduled(prompt)] }
+  const warm = await handler(warmPayload, echo(warmPayload))
+  assert.equal(warm.kind, 'enter')
+  const warmText = JSON.stringify(warm.messages)
+  assert.match(warmText, /WARM/)
+  assert.match(warmText, /本轮不要调用工具/)
+  assert.doesNotMatch(warmText, /dsh-task --tick-check/)
+  assert.match(warmText, /CTX/)
+
+  // 有活可干：ACT 带具体原因，模型直接加载 skill；上下文仍在。
+  await rm(store.currentPath, { force: true })
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '心跳复用 ACT', priority: 'P2', module: 'loop', acceptance: 'node selftest.mjs' }])
+  await store.saveBacklog(data.backlog)
+  const actPayload = { step: 1, messages: [scheduled(prompt)] }
+  const act = await handler(actPayload, echo(actPayload))
+  assert.equal(act.kind, 'enter')
+  const actText = JSON.stringify(act.messages)
+  assert.match(actText, /ACT:/)
+  assert.doesNotMatch(actText, /dsh-task --tick-check/)
+  assert.match(actText, /task-loop/)
+  assert.match(actText, /CTX/)
+
+  // 两次判定都落日志，且没有走 gate-exception。
+  const stats = await heartbeatStats(store)
+  assert.deepEqual({ total: stats.total, warm: stats.warm, act: stats.act, error: stats.error }, { total: 2, warm: 1, act: 1, error: 0 })
+
+  await rm(dir, { recursive: true, force: true })
+}
+
 /** 1.7.0 心跳 start/stop 提示 + task_status 的 24h 观测。 */
 async function testHeartbeatLifecycleHints() {
   const dir = await makePlainDir()
@@ -4109,6 +4157,7 @@ async function main() {  const tests = [
     ['tick-check CLI：一行输出、退出码 0、无任务池 NOOP', testTickCheckCli],
     ['心跳闸门：NOOP 丢弃 / ACT 放行 / worker 正常 WARM / pre-step 接线', testHeartbeatGate],
     ['心跳观测：闸门落日志 / 24h 计数 / start-stop 提示 / task_status 展示', testHeartbeatLifecycleHints],
+    ['心跳判定复用：WARM / ACT 改写提示、保留上下文、不再重跑 tick-check', testHeartbeatVerdictReuse],
     ['调度员归属：异会话 start/tick/stop 被拒，停机后可接管，旧 session 兼容，超预算可接管', testLoopOwnership],
     ['空闲停机：超过 idleStopMin 返回 ACT:stop，0 关闭', testIdleStop],
     ['run.log 事件：DISPATCH / WATCHDOG / DECIDED / REJECTED / ROLLBACK', testRunLogEvents],

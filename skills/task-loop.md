@@ -76,7 +76,7 @@
 - `task_loop action=stop reason=…`：写 STOP、`session.active=false`、记 STOP。
 - 总结：交付列表、待决策（问题+选项）、阻塞、待验证数、失败留存 `refs/task-failed/*`。
 - STOP 保留到下次 `action=start`。
-- 心跳：`schedule_create` 每 4 分钟投提醒（第一行含标记 + JSON cwd/owner），停机 `schedule_delete`；NOOP 由 `agent/pre-step` 预判丢弃。没有 cwd 的 1.7 旧日程会 fail-open，重建；细则见 notify。
+- 心跳：`schedule_create` 每 4 分钟投提醒（第一行含标记 + JSON cwd/owner），停机 `schedule_delete`；NOOP 由 `agent/pre-step` 预判丢弃，WARM/ACT 复用判定、不重跑 tick-check。没有 cwd 的 1.7 旧日程会 fail-open，重建；细则见 notify。
 
 ## F. 运行时
 

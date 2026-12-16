@@ -11,7 +11,7 @@
 [![DSH plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-a78bfa)](https://github.com/qiqll/dsh-task-suite)
 [![awesome-dsh-plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
 
-[**介绍页**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [插件市场](https://awesome-dsh-plugin.com) · [Release 1.8.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.8.0)
+[**介绍页**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [插件市场](https://awesome-dsh-plugin.com) · [Release 1.9.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.9.0)
 
 把 Claude 的 `task-*` 任务体系移植到 DeepSeek Harness：一份 Markdown 任务池、一套状态机、主会话调度、后台 worker、机器验收，以及一个只读的可视化面板。
 
@@ -340,7 +340,8 @@ BRIEF:
   `[[dsh-task-suite:heartbeat]]` + JSON `{"cwd": "...", "owner": "..."}`，循环运行期间建议每 4
   分钟一次。`agent/pre-step` 的 payload 没有 agent / cwd，闸门从这一行读任务池路径；先跑
   `dsh-task --tick-check`：`NOOP` 直接丢弃（不产生模型请求），`ACT` 放行，worker 正常时放行一次
-  `WARM` 保温缓存。没有 `cwd` 的 1.7 旧模板会 fail-open，需要重建日程；不带标记的心跳不拦，仍按
+  `WARM` 保温缓存。`WARM` / `ACT` 会把判定结果直接写回心跳消息，模型不再重跑一次 `tick-check`，
+  本轮 runtime context 保留。没有 `cwd` 的 1.7 旧模板会 fail-open，需要重建日程；不带标记的心跳不拦，仍按
   原方式进入模型。`task_loop start` 的返回带 `schedule_create` 参数，`stop` 返回里提醒
   `schedule_delete`；每次判定写入 `auto/heartbeat.log`，`task_status` 汇总最近 24h 的
   DROP / WARM / ACT / ERROR 计数。

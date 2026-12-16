@@ -2,6 +2,29 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## 1.9.0 — 2026-12-16
+
+小步升级：**闸门只判一次，模型不再重跑 tick-check。**
+
+1.8 让闸门拿到了 cwd，但 WARM / ACT 仍把原始心跳 prompt 交给模型，模型又执行一次 `tick-check`；WARM 窗口内每 4 分钟重复一次。现在 `agent/pre-step` 判定后直接改写这一批心跳消息：
+
+- `DROP` 仍然 `reject`，不进模型。
+- `WARM` 改成极短提示“NOOP（WARM 保温），本轮不要调用工具，只回一个点”，不再跑 CLI。
+- `ACT` 带上 `ACT:<原因>`，直接加载 `task-loop`，不再让模型重跑 `tick-check`。
+- 先走默认上下文装配，再只替换心跳消息，本轮 runtime context 不丢；多条重复心跳只保留一条。
+- `tick-check` 失败、没有任务池、非心跳、`step > 1` 仍然原样放行（fail-open），行为和 1.8 一致。
+- 文档：`loop-notify` 补判定复用口径；`task-loop` 主文件补一句；两个 README 同步。
+
+### 验证
+
+```text
+npm run test:all
+98 PASS（selftest + dashboard + CLI）
+version-check: 1.9.0 一致
+```
+
+**没做**：并行 worker、模型分级、`/task:reflect` 仍未开始。
+
 ## 1.8.0 — 2026-12-15
 
 小步升级：**一个工作区只认一个调度员；心跳闸门也终于拿到真正的任务池路径。**

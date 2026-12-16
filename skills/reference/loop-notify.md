@@ -41,8 +41,9 @@ DSH 没有内建 cron。需要无人值守时用 `schedule_create` 投递提醒�
 
 - **闸门**：整批都是带标记的定时消息时，插件在 `agent/pre-step` 先跑 `tick-check`：
   - `NOOP` → 直接丢弃，不产生模型请求；模型根本看不到这条提醒，所以不需要回点。
-  - `ACT` → 原样放行，按下面第 3 条走。
-  - worker 正在跑且看门狗正常、开工未满 `heartbeatWarmMin`（默认 60 分钟）→ 放行一次 WARM，让上下文缓存保持热着；模型跑完 tick-check 看到 `NOOP`，回一个点即可。
+  - `ACT` → 把 `ACT:<原因>` 直接写回心跳消息，模型加载 `task-loop` 继续，不再重跑 `tick-check`。
+  - worker 正在跑且看门狗正常、开工未满 `heartbeatWarmMin`（默认 60 分钟）→ 改写成“NOOP（WARM 保温），只回一个点”，不调用工具；上下文缓存保持热着。
+  - 判定后会先走默认上下文装配，再只替换心跳消息，所以本轮 runtime context 不丢；多条重复心跳只保留一条。
   - 人打的心跳、其它 schedule、混了用户消息 / worker 通知的批次、`step > 1` 的回合中投递都不拦；没有 cwd、任务池不存在或判定失败也放行（fail-open）。JSON 里的 owner 与当前 session owner 不一致时，不替别的调度员判定。
 - `--tick-check` 纯读、只输出一行 `NOOP` 或 `ACT:<原因>`，绝大多数心跳不必加载 skill、也不读一堆状态，只花几十个 token。
 - `ACT` 的原因按调度顺序给出：停机条件（STOP / 交付上限 / 时长 / 无进展）、inbox 未合并、worker 已交付待验收 / 已验收待收尾 / 被叫停、看门狗告警 / 硬超时、待验证到期、有待派发任务、循环未运行、循环空闲超过 `idleStopMin`。
