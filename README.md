@@ -11,7 +11,7 @@
 [![DSH plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-a78bfa)](https://github.com/qiqll/dsh-task-suite)
 [![awesome-dsh-plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
 
-[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.9.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.9.0)
+[**Landing page**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [Plugin market](https://awesome-dsh-plugin.com) · [Release 1.10.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.10.0)
 
 A port of Claude's `task-*` workflow to DeepSeek Harness: a Markdown task pool, a state machine, a lead session that schedules instead of coding, background workers with fresh context, machine acceptance, and a read-only live dashboard.
 
@@ -350,6 +350,11 @@ Override in `cordis.patch.yml` under `config`:
   `task_loop start` returns the exact `schedule_create` arguments; `stop` reminds you to
   `schedule_delete`. Each judged beat is appended to `auto/heartbeat.log`, and `task_status`
   shows the last 24h drop / warm / act / error counts.
+- Timeout cleanup catches up: if the loop was stopped long enough to miss the one-day notice, a
+  pending task already past its default-pass date gets a backfilled notice at the due date and is
+  archived on that same check; a task that just reaches the due date still gets the normal 24h.
+  `task_status` splits pending into default-pass / overdue-missing-notice / manual and prints the
+  `dsh-task --pass` command; `task_loop start` runs the check before its first tick.
 - Machine acceptance is a Node rewrite of the original `verify_tests.sh` / `check_test_weakening.sh`, with the same verdicts.
 - Adds a read-only Web panel; `backlog.md` remains the single source of truth.
 

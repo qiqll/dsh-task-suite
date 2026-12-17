@@ -15,7 +15,7 @@ import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requ
 import { tickCheck } from './lib/tickcheck.js'
 import { heartbeatDecision, isTaskHeartbeat, registerHeartbeatGate, HEARTBEAT_MARKER, recordHeartbeat, heartbeatStats } from './lib/heartbeat.js'
 import { currentWork } from './lib/tasks.js'
-import { checkVerifyTimeout, describeVerifyRows, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState, HOLD_MARKERS } from './lib/verifyflow.js'
+import { checkVerifyTimeout, describeVerifyRows, verifyQueue, stampVerifyEntry, normalizeVerifySteps, timeoutDaysOf, verifyState, HOLD_MARKERS } from './lib/verifyflow.js'
 import { createTools } from './lib/tools.js'
 import { definitionHash, definitionHashV1, definitionHashV2, taskDefinition, acceptanceClause, _clearFrozenDefinitions, definitionDrift, restoreDefinition, frozenRedGreen, redGreenMode, claimRecordedDefinitionHash } from './lib/tasks.js'
 import { isPassAnswer, isRejectAnswer, routeDecision } from './lib/decide.js'
@@ -2035,7 +2035,7 @@ async function testVerifyTimeoutPass() {
   t2.note = `验收：bash tests/run.sh；待验证起：${daysAgo(20)}；怎么验：bash tests/run.sh；默认通过：否`
   const t3 = data.backlog.tasks.find(t => t.id === 'T-003')
   t3.status = '待验证'
-  t3.note = `验收：bash tests/run.sh；自动交付（${daysAgo(30)}）：commits deadbeef；待验证起：${daysAgo(30)}；怎么验：bash tests/run.sh`
+  t3.note = `验收：bash tests/run.sh；自动交付（${daysAgo(6)}）：commits deadbeef；待验证起：${daysAgo(6)}；怎么验：bash tests/run.sh`
   await store.saveBacklog(data.backlog)
 
   // 到期前 1 天：状态里能看到「明天默认通过」，但还没写预告。
@@ -2073,6 +2073,63 @@ async function testVerifyTimeoutPass() {
   const tail = await store.logTail(60)
   assert.ok(tail.some(l => l.includes('TIMEOUT_PASS')), tail.join('\n'))
   assert.ok(tail.some(l => l.includes('TIMEOUT_HOLD')), tail.join('\n'))
+  await rm(dir, { recursive: true, force: true })
+}
+
+async function testVerifyTimeoutCatchUp() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  let data = await store.load()
+  addTasks(data.backlog, [
+    { title: '错过预告直接归档', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh' },
+    { title: 'hold 不动', priority: 'P2', module: 'core', acceptance: 'bash tests/run.sh' },
+    { title: '刚到期只预告', priority: 'P2', module: 'core', acceptance: 'bash tests/run.sh' },
+  ])
+  await store.saveBacklog(data.backlog)
+  await writeFile(join(dir, 'catchup.txt'), 'ok\n')
+  const sha = await commit(dir, 'feat(core): T-001 catchup')
+  data = await store.load()
+  const t1 = data.backlog.tasks.find(t => t.id === 'T-001')
+  t1.status = '待验证'
+  t1.note = `验收：bash tests/run.sh；自动交付（${daysAgo(10)}）：commits ${sha}；待验证起：${daysAgo(10)}；怎么验：bash tests/run.sh`
+  const t2 = data.backlog.tasks.find(t => t.id === 'T-002')
+  t2.status = '待验证'
+  t2.note = `验收：bash tests/run.sh；待验证起：${daysAgo(10)}；怎么验：bash tests/run.sh；默认通过：否`
+  const t3 = data.backlog.tasks.find(t => t.id === 'T-003')
+  t3.status = '待验证'
+  t3.note = `验收：bash tests/run.sh；待验证起：${daysAgo(7)}；怎么验：bash tests/run.sh`
+  await store.saveBacklog(data.backlog)
+
+  const queue = verifyQueue(data.backlog)
+  assert.equal(queue.auto.length, 2)
+  assert.equal(queue.manual.length, 1)
+  assert.equal(queue.overdue.length, 1)
+
+  const first = await checkVerifyTimeout({ store })
+  assert.ok(first.closed.some(c => c.task === 'T-001'), JSON.stringify(first))
+  assert.ok(first.caught_up.some(c => c.task === 'T-001'), JSON.stringify(first))
+  assert.ok(first.held.some(h => h.task === 'T-002'), JSON.stringify(first))
+  assert.ok(first.announced.some(a => a.task === 'T-003'), JSON.stringify(first))
+  const log = await store.logTail(40)
+  assert.ok(log.some(l => /T-001 \| VERIFY_CATCHUP/.test(l)), log.join('\n'))
+  assert.ok(log.some(l => /T-001 \| TIMEOUT_PASS/.test(l)), log.join('\n'))
+
+  data = await store.load()
+  assert.equal(data.backlog.tasks.some(t => t.id === 'T-001'), false)
+  assert.ok(data.backlog.tasks.some(t => t.id === 'T-002' && t.status === '待验证'))
+  const left3 = data.backlog.tasks.find(t => t.id === 'T-003')
+  assert.ok(left3 && left3.status === '待验证')
+  assert.match(left3.note, /超时预告：\d{4}-\d{2}-\d{2} \d{2}:\d{2}/)
+  assert.doesNotMatch(left3.note, /（补课）/)
+
+  const text = buildStatusReport({ ...data, current: null, session: null }, {
+    verifyRows: describeVerifyRows(data.backlog),
+    verifySummary: verifyQueue(data.backlog),
+  })
+  assert.match(text, /可默认通过 1 条/)
+  assert.match(text, /需人工 1 条：T-002/)
+  assert.match(text, /dsh-task --pass/)
   await rm(dir, { recursive: true, force: true })
 }
 
@@ -4145,6 +4202,7 @@ async function main() {  const tests = [
     ['派发前脏文件：requireCleanTree 挂待决策不派发，清理后恢复', testDispatchDirtyTreeRequireClean],
     ['待验证超时配置：缺省 7 / 0 关闭 / 旧 backlog 兼容', testVerifyTimeoutConfig],
     ['待验证：到期前提示 + 超时默认通过 + 不可达转待决策', testVerifyTimeoutPass],
+    ['待验证补课：错过预告的过期任务首次检查归档 / 刚到期只预告 / hold 不动 / 状态分区', testVerifyTimeoutCatchUp],
     ['待验证：老报告待补 + 别默认通过 hold', testManualVerifyHold],
     ['自动验收：规则 a / 规则 b / 手动单步不自动验收', testAutoAcceptRules],
     ['衍生任务 P3 只录不做 + 安全例外入队', testDerivedP3Security],

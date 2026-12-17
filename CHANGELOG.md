@@ -2,6 +2,28 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## 1.10.0 — 2026-12-17
+
+小步升级：**验收债补课——错过预告的过期任务，不再多等一天。**
+
+循环停过一段时间后，`待验证` 可能早已过到期日却还没发预告；旧逻辑第一次检查只补预告，再等 24 小时，于是旧账会长期卡在队列里。现在：
+
+- `checkVerifyTimeout` 对 `已过到期日但缺预告` 的任务，按原到期日补一条 `超时预告：<due> 00:00（补课）`，本次检查即可归档；刚到期（`days == timeoutDays`）仍按正常节奏先预告 24 小时。
+- 补课归档照常写 `VERIFY_CATCHUP` 与 `TIMEOUT_PASS`，关闭方式仍是 `超时默认通过（N 天无人打回）`；交付提交不可达仍转待决策，hold 任务不动。
+- `task_status` 的待验证段新增「可默认通过 / 已过期缺预告 / 需人工」计数，并给出 `dsh-task --pass` 命令（hold 自动跳过；只关部分用 `--except`）。
+- `task_loop start` 启动时先跑一次到期检查，返回补课 / 归档摘要，再进入第一次 tick。
+- 文档：`loop-watchdog`、`admin-delivery` 补补课口径。
+
+### 验证
+
+```text
+npm run test:all
+99 PASS（selftest 75 + dashboard 11 + CLI 13）
+version-check: 1.10.0 一致
+```
+
+**没做**：并行 worker、模型分级、`/task:reflect` 仍未开始。
+
 ## 1.9.0 — 2026-12-16
 
 小步升级：**闸门只判一次，模型不再重跑 tick-check。**

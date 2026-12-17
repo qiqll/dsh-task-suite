@@ -11,7 +11,7 @@
 [![DSH plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-a78bfa)](https://github.com/qiqll/dsh-task-suite)
 [![awesome-dsh-plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
 
-[**介绍页**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [插件市场](https://awesome-dsh-plugin.com) · [Release 1.9.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.9.0)
+[**介绍页**](https://qiqll.github.io/dsh-task-suite/) · [npm](https://www.npmjs.com/package/dsh-task-suite) · [插件市场](https://awesome-dsh-plugin.com) · [Release 1.10.0](https://github.com/qiqll/dsh-task-suite/releases/tag/v1.10.0)
 
 把 Claude 的 `task-*` 任务体系移植到 DeepSeek Harness：一份 Markdown 任务池、一套状态机、主会话调度、后台 worker、机器验收，以及一个只读的可视化面板。
 
@@ -345,6 +345,9 @@ BRIEF:
   原方式进入模型。`task_loop start` 的返回带 `schedule_create` 参数，`stop` 返回里提醒
   `schedule_delete`；每次判定写入 `auto/heartbeat.log`，`task_status` 汇总最近 24h 的
   DROP / WARM / ACT / ERROR 计数。
+- 超时清账会补课：循环停过、错过到期前 1 天预告的任务，下次检查按原到期日补一条预告并当次归档；
+  刚到期仍按正常节奏等 24 小时。`task_status` 把待验证分成可默认通过 / 已过期缺预告 / 需人工，
+  并给出 `dsh-task --pass` 命令；`task_loop start` 第一次 tick 前会先跑一次清账。
 - 机器验收在原 `verify_tests.sh` / `check_test_weakening.sh` 的基础上重写为
   Node 实现，判定口径保持一致。
 - 提供只读 Web 面板；`backlog.md` 仍是任务池的唯一事实来源。
