@@ -3,7 +3,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useEffect, useMemo, useState } = React
+    const { useEffect, useMemo, useRef, useState } = React
 
     const STATUS_TONE = {
       '待开始': 'idle',
@@ -403,19 +403,24 @@ window.__ModuleLoader__.load({
         ctx.effect(() => ctx.inject(['betterSidebar'], (injected) => {
           const betterSidebar = injected.get?.('betterSidebar')
           if (!betterSidebar?.registerTab) return
+          let tabDisposer = null
+          try {
+            tabDisposer = betterSidebar.registerTab({
+              id: 'dsh-task-suite:dashboard',
+              title: () => '任务流水线',
+              description: () => '任务池、worker、门禁与运行指标',
+              icon: size => h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
+                h('path', { d: 'M4 6h6M14 6h6M4 12h16M4 18h6M14 18h6', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round' }),
+                h('circle', { cx: 11, cy: 6, r: 1.5, fill: 'currentColor' }),
+                h('circle', { cx: 13, cy: 18, r: 1.5, fill: 'currentColor' })),
+              order: 40,
+              single: true,
+              component: Dashboard,
+            })
+          } catch {
+            return
+          }
           sidebarHost = betterSidebar
-          const tabDisposer = betterSidebar.registerTab({
-            id: 'dsh-task-suite:dashboard',
-            title: () => '任务流水线',
-            description: () => '任务池、worker、门禁与运行指标',
-            icon: size => h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
-              h('path', { d: 'M4 6h6M14 6h6M4 12h16M4 18h6M14 18h6', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round' }),
-              h('circle', { cx: 11, cy: 6, r: 1.5, fill: 'currentColor' }),
-              h('circle', { cx: 13, cy: 18, r: 1.5, fill: 'currentColor' })),
-            order: 40,
-            single: true,
-            component: Dashboard,
-          })
 
           return () => {
             if (sidebarHost === betterSidebar) sidebarHost = null
@@ -426,6 +431,38 @@ window.__ModuleLoader__.load({
         ctx.effect(() => {
           const Launcher = () => {
             const [open, setOpen] = useState(false)
+            const launcherRef = useRef(null)
+            const panelRef = useRef(null)
+            const close = () => {
+              setOpen(false)
+              try { launcherRef.current?.focus?.() } catch {}
+            }
+            useEffect(() => {
+              if (!open) return undefined
+              const onKey = event => {
+                if (event.key === 'Escape') {
+                  event.stopPropagation()
+                  close()
+                  return
+                }
+                if (event.key !== 'Tab') return
+                const root = panelRef.current
+                if (!root?.querySelectorAll) return
+                const focusables = Array.from(root.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+                if (!focusables.length) return
+                const first = focusables[0]
+                const last = focusables[focusables.length - 1]
+                if (event.shiftKey && document.activeElement === first) {
+                  event.preventDefault()
+                  last.focus()
+                } else if (!event.shiftKey && document.activeElement === last) {
+                  event.preventDefault()
+                  first.focus()
+                }
+              }
+              window.addEventListener('keydown', onKey)
+              return () => window.removeEventListener('keydown', onKey)
+            }, [open])
             const toggle = () => {
               const host = sidebarHost
               if (host?.openTab) {
@@ -435,13 +472,16 @@ window.__ModuleLoader__.load({
                   return
                 } catch {}
               }
-              setOpen(value => !value)
+              if (open) close()
+              else setOpen(true)
             }
             return h(React.Fragment, null,
               h('button', {
+                ref: launcherRef,
                 type: 'button',
                 title: open ? '收起任务流水线' : '打开任务流水线',
-                'aria-expanded': open,
+                'aria-expanded': sidebarHost ? undefined : open,
+                'aria-haspopup': sidebarHost ? undefined : 'dialog',
                 onClick: toggle,
                 style: {
                   position: 'fixed',
@@ -468,7 +508,9 @@ window.__ModuleLoader__.load({
                   h('circle', { cx: 13, cy: 18, r: 1.5, fill: 'currentColor' })),
                 '任务流水线'),
               open ? h('div', {
+                ref: panelRef,
                 role: 'dialog',
+                'aria-modal': 'true',
                 'aria-label': '任务流水线',
                 style: {
                   position: 'fixed',
@@ -499,13 +541,16 @@ window.__ModuleLoader__.load({
                   h('button', {
                     type: 'button',
                     title: '关闭',
-                    onClick: () => setOpen(false),
+                    autoFocus: true,
+                    onClick: close,
                     style: {
                       border: '1px solid var(--dsw-alias-border-l2)',
                       background: 'transparent',
                       color: 'var(--dsw-alias-label-secondary)',
                       borderRadius: 6,
                       padding: '2px 8px',
+                      minWidth: 24,
+                      minHeight: 24,
                       fontSize: 11,
                       cursor: 'pointer',
                     },
