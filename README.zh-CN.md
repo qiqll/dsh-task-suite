@@ -62,7 +62,7 @@ task_loop action=tick        # 把返回的 worker_prompt 交给 subagent
 # subagent 交付后：task_accept report="<报告块>" → task_confirm
 ```
 
-然后从右侧栏 `+` 菜单或右下角 **任务流水线** 打开面板，看任务从「待开始」走到「待验证」。
+然后点右下角 **任务流水线** 浮动按钮打开面板（无需安装其他插件），看任务从「待开始」走到「待验证」。
 
 ![DSH 任务流水线：主 Agent 调度、后台 Worker 执行、机器验收](docs/screenshots/pipeline-overview.png)
 
@@ -80,12 +80,14 @@ task_loop action=tick        # 把返回的 worker_prompt 交给 subagent
 
 ## 安装
 
-npm 安装（推荐）：
+npm 安装（推荐）。最稳的是在应用内装：**设置 → 插件** 搜索 `dsh-task-suite` 安装——它作用于应用当前使用的 profile，不会装错。命令行等价写法：
 
 ```sh
 dsh plugin --profile desktop add dsh-task-suite
-# Web profile 用 --profile web
+# 桌面版用 --profile desktop；Web 版用 --profile web
 ```
+
+> awesome-dsh-plugin 和 DSH Go 的市场卡片统一生成的命令是 `dsh plugin --profile web add dsh-task-suite`。**桌面版用户照抄会把插件装进 `web` profile，桌面应用里看不到。** 请改成 `--profile desktop`，或直接在 **设置 → 插件** 里安装。
 
 也可以从 GitHub 源码安装：
 
@@ -95,7 +97,7 @@ dsh plugin --profile desktop add qiqll/dsh-task-suite
 
 > `--profile` 必填：桌面版通常是 `desktop`，Web 版是 `web`；换成你实际使用的 profile 名。
 
-桌面版也可以在 **设置 → 插件** 里搜索 `dsh-task-suite` 安装。首次安装后工具与三个 skill（`task-admin` / `task-loop` / `task-worker`）自动注册。
+安装本插件**不要求**先装 `dsh-better-sidebar`：右下角「任务流水线」浮动按钮点开就是页内只读面板，独立可用。如果你本来就装了 [dsh-better-sidebar](https://github.com/omdsh-dev/DSH-better-sidebar)，同一视图还会注册为右侧栏标签页，并出现在右侧栏 `+` 菜单里。
 
 **首次安装后必须完整退出并重新打开 DSH。** Web 客户端插件表在进程启动时组合，只刷新页面不会加载新插件的客户端部分；Host 工具和任务池不受影响。之后进入任意会话即可使用。
 
@@ -117,8 +119,8 @@ dsh plugin --profile desktop add qiqll/dsh-task-suite
 
 打开方式（进入任意会话后）：
 
-- 右下角浮动按钮 **任务流水线**（最直接）；
-- 右侧栏顶部的 **+** 菜单 → **任务流水线**。
+- 右下角浮动按钮 **任务流水线**：始终可用；没有 better-sidebar 时展开页内只读面板，有则打开右侧栏标签页；
+- 右侧栏顶部的 **+** 菜单 → **任务流水线**（需要安装 `dsh-better-sidebar`）。
 
 面板每 5 秒刷新，包含：
 
@@ -129,7 +131,7 @@ dsh plugin --profile desktop add qiqll/dsh-task-suite
 - **Agent**：主 agent 与当前子 agent 的活动状态；
 - **最近流水**：运行日志里的 claim / done / confirm / reject / stop。
 
-UI 依赖 [dsh-better-sidebar](https://github.com/omdsh-dev/DSH-better-sidebar)，但它是**软依赖**：没有安装时任务工具、API、任务池全部正常，只是没有这个面板；Web 也不会因此启动失败。
+面板自带入口，不依赖其他插件：浮动按钮在页内展开只读面板。如果安装了 [dsh-better-sidebar](https://github.com/omdsh-dev/DSH-better-sidebar)，同一视图还会注册为右侧栏标签页，浮动按钮改为打开该标签页。
 
 数据来自插件注册的只读接口 `GET /dsh-task-suite/state?sessionId=…&cwd=…`，不会修改任务池。
 

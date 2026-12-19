@@ -62,7 +62,7 @@ task_loop action=tick        # hand the returned worker_prompt to a subagent
 # after the subagent reports: task_accept report="<report block>" → task_confirm
 ```
 
-Then open **Task Pipeline** from the right-sidebar `+` menu or the floating button, and watch a task move from `pending` to `awaiting verification`.
+Then open **Task Pipeline** from the floating button at the bottom right (no other plugin required), and watch a task move from `pending` to `awaiting verification`.
 
 ![DSH Task Pipeline: lead agent schedules, background worker executes, machine accepts](docs/screenshots/pipeline-overview.png)
 
@@ -80,12 +80,14 @@ Then open **Task Pipeline** from the right-sidebar `+` menu or the floating butt
 
 ## Install
 
-From npm (recommended):
+From npm (recommended). The safest path is inside the app: **Settings → Plugins** → search `dsh-task-suite` → install. It targets the profile the app is actually running, so you cannot land in the wrong profile. The CLI equivalent:
 
 ```sh
 dsh plugin --profile desktop add dsh-task-suite
-# use --profile web for the Web profile
+# desktop app: --profile desktop; Web profile: --profile web
 ```
+
+> Plugin-market cards on awesome-dsh-plugin and DSH Go are generated with `dsh plugin --profile web add dsh-task-suite`. If you run the **desktop** app and copy that line literally, the tool and task pool install into the `web` profile and the desktop app will not show them. Use `--profile desktop`, or just install from **Settings → Plugins**.
 
 Or straight from GitHub:
 
@@ -95,7 +97,7 @@ dsh plugin --profile desktop add qiqll/dsh-task-suite
 
 > `--profile` is required: `desktop` for the desktop app, `web` for the Web build. Use whatever profile name you actually run.
 
-You can also install from **Settings → Plugins** by searching for `dsh-task-suite`. Tools and the three skills (`task-admin` / `task-loop` / `task-worker`) register automatically.
+Installing this plugin does **not** require `dsh-better-sidebar`. The floating **Task Pipeline** button opens an in-page panel and works standalone. If you already use [dsh-better-sidebar](https://github.com/omdsh-dev/DSH-better-sidebar), the same view also appears as a right-sidebar tab and from the `+` menu.
 
 **After the first install you must fully quit and reopen DSH.** The Web client plugin graph is composed at process start; a page refresh does not load the client half of a new plugin. Host tools and the task pool are unaffected. After that, any session works.
 
@@ -115,10 +117,10 @@ The dashboard footer and `dsh-task --help` both link here, so you do not have to
 
 **Task Pipeline** is a read-only dashboard that gathers the task pool, the current worker, the gates, and runtime metrics in the right sidebar.
 
-Two ways to open it (from any session):
+Ways to open it (from any session):
 
-- the floating **Task Pipeline** button at the bottom right (the most direct one);
-- the **+** menu at the top of the right sidebar → **Task Pipeline**.
+- the floating **Task Pipeline** button at the bottom right — always available; opens an in-page panel when no better-sidebar host is present, otherwise opens the right-sidebar tab;
+- the **+** menu at the top of the right sidebar → **Task Pipeline** (only with `dsh-better-sidebar` installed).
 
 It refreshes every 5 seconds and shows:
 
@@ -129,7 +131,7 @@ It refreshes every 5 seconds and shows:
 - **Agents**: activity of the lead agent and the current subagent;
 - **Recent activity**: claim / done / confirm / reject / stop from the run log.
 
-The UI depends on [dsh-better-sidebar](https://github.com/omdsh-dev/DSH-better-sidebar), but only as a **soft dependency**: without it, tools, the API, and the task pool all work — you just lose the panel, and the Web app still boots.
+The dashboard is self-contained: the floating button needs no other plugin and falls back to an in-page read-only panel. If [dsh-better-sidebar](https://github.com/omdsh-dev/DSH-better-sidebar) is installed, the same view also registers as a right-sidebar tab and the floating button opens that tab instead.
 
 Data comes from a read-only endpoint the plugin registers: `GET /dsh-task-suite/state?sessionId=…&cwd=…`. It never mutates the pool.
 
