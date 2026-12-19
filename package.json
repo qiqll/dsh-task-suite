@@ -55,7 +55,7 @@
   },
   "scripts": {
     "test": "node selftest.mjs",
-    "test:all": "node selftest.mjs && node test-dashboard.mjs && node bin/dsh-task --selftest && node scripts/check-version.mjs"
+    "test:all": "node selftest.mjs && node test-dashboard.mjs && node test-client.mjs && node bin/dsh-task --selftest && node scripts/check-version.mjs"
   },
   "publishConfig": {
     "access": "public"

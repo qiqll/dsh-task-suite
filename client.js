@@ -394,9 +394,16 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       apply(ctx) {
+        // The panel must not disappear when dsh-better-sidebar is absent:
+        // the floating launcher lives in the core shell.overlay slot and
+        // opens the right-sidebar tab when a host is available, otherwise it
+        // toggles the same Dashboard inside an in-page overlay.
+        let sidebarHost = null
+
         ctx.effect(() => ctx.inject(['betterSidebar'], (injected) => {
           const betterSidebar = injected.get?.('betterSidebar')
           if (!betterSidebar?.registerTab) return
+          sidebarHost = betterSidebar
           const tabDisposer = betterSidebar.registerTab({
             id: 'dsh-task-suite:dashboard',
             title: () => '任务流水线',
@@ -410,36 +417,101 @@ window.__ModuleLoader__.load({
             component: Dashboard,
           })
 
-          const Launcher = () => h('button', {
-            type: 'button',
-            title: '打开任务流水线',
-            onClick: () => {
-              try { betterSidebar.openTab({ type: 'dsh-task-suite:dashboard' }) } catch {}
-            },
-            style: {
-              position: 'fixed',
-              right: 14,
-              bottom: 14,
-              zIndex: 70,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '6px 10px',
-              borderRadius: 999,
-              border: '1px solid var(--dsw-alias-border-l2)',
-              background: 'var(--dsw-alias-bg-layer-1)',
-              color: 'var(--dsw-alias-label-primary)',
-              boxShadow: '0 2px 10px rgba(0,0,0,.12)',
-              cursor: 'pointer',
-              font: '12px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-              pointerEvents: 'auto',
-            },
-          },
-            h('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
-              h('path', { d: 'M4 6h6M14 6h6M4 12h16M4 18h6M14 18h6', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round' }),
-              h('circle', { cx: 11, cy: 6, r: 1.5, fill: 'currentColor' }),
-              h('circle', { cx: 13, cy: 18, r: 1.5, fill: 'currentColor' })),
-            '任务流水线')
+          return () => {
+            if (sidebarHost === betterSidebar) sidebarHost = null
+            try { tabDisposer?.() } catch {}
+          }
+        }), 'dsh-task-suite: dashboard tab')
+
+        ctx.effect(() => {
+          const Launcher = () => {
+            const [open, setOpen] = useState(false)
+            const toggle = () => {
+              const host = sidebarHost
+              if (host?.openTab) {
+                try {
+                  host.openTab({ type: 'dsh-task-suite:dashboard' })
+                  setOpen(false)
+                  return
+                } catch {}
+              }
+              setOpen(value => !value)
+            }
+            return h(React.Fragment, null,
+              h('button', {
+                type: 'button',
+                title: open ? '收起任务流水线' : '打开任务流水线',
+                'aria-expanded': open,
+                onClick: toggle,
+                style: {
+                  position: 'fixed',
+                  right: 14,
+                  bottom: 14,
+                  zIndex: 70,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '6px 10px',
+                  borderRadius: 999,
+                  border: '1px solid var(--dsw-alias-border-l2)',
+                  background: 'var(--dsw-alias-bg-layer-1)',
+                  color: 'var(--dsw-alias-label-primary)',
+                  boxShadow: '0 2px 10px rgba(0,0,0,.12)',
+                  cursor: 'pointer',
+                  font: '12px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+                  pointerEvents: 'auto',
+                },
+              },
+                h('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
+                  h('path', { d: 'M4 6h6M14 6h6M4 12h16M4 18h6M14 18h6', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round' }),
+                  h('circle', { cx: 11, cy: 6, r: 1.5, fill: 'currentColor' }),
+                  h('circle', { cx: 13, cy: 18, r: 1.5, fill: 'currentColor' })),
+                '任务流水线'),
+              open ? h('div', {
+                role: 'dialog',
+                'aria-label': '任务流水线',
+                style: {
+                  position: 'fixed',
+                  right: 14,
+                  bottom: 58,
+                  zIndex: 71,
+                  width: 'min(440px, calc(100vw - 28px))',
+                  maxHeight: 'min(78vh, 720px)',
+                  overflow: 'auto',
+                  background: 'var(--dsw-alias-bg-layer-2)',
+                  border: '1px solid var(--dsw-alias-border-l2)',
+                  borderRadius: 12,
+                  boxShadow: '0 8px 30px rgba(0,0,0,.25)',
+                  pointerEvents: 'auto',
+                },
+              },
+                h('div', {
+                  style: {
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '6px 8px 2px',
+                    font: '12px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+                    color: 'var(--dsw-alias-label-primary)',
+                  },
+                },
+                  h('strong', null, '任务流水线'),
+                  h('button', {
+                    type: 'button',
+                    title: '关闭',
+                    onClick: () => setOpen(false),
+                    style: {
+                      border: '1px solid var(--dsw-alias-border-l2)',
+                      background: 'transparent',
+                      color: 'var(--dsw-alias-label-secondary)',
+                      borderRadius: 6,
+                      padding: '2px 8px',
+                      fontSize: 11,
+                      cursor: 'pointer',
+                    },
+                  }, '关闭')),
+                h(Dashboard, { scope: {}, visible: open })) : null)
+          }
 
           const launcherDisposer = ctx.slots.inject('shell.overlay', () => ctx.slots.register({
             name: 'shell.overlay',
@@ -447,11 +519,8 @@ window.__ModuleLoader__.load({
             order: 60,
           }, Launcher))
 
-          return () => {
-            try { launcherDisposer?.() } catch {}
-            try { tabDisposer?.() } catch {}
-          }
-        }), 'dsh-task-suite: dashboard surface')
+          return () => { try { launcherDisposer?.() } catch {} }
+        }, 'dsh-task-suite: dashboard launcher')
       },
     }
   },
