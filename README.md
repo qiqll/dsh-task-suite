@@ -183,6 +183,16 @@ before the worker starts, so they easily get counted as the worker's changes or 
 Set `requireCleanTree: true` to hang the picked task as “needs decision” instead of dispatching until the
 tree is clean (clean up, answer the decision, then tick again).
 
+## Task templates
+
+Ten ready-to-edit templates ship with the plugin. In a fresh workspace, pick one and run it in three steps:
+
+1. `task_templates action=list` — choose a template id (e.g. `regression-test`).
+2. `task_templates action=add id=regression-test` — writes it into `.dsh/tasks/backlog.md` with acceptance criteria.
+3. `task_status` → `task_pick mode=manual task_id=T-001` (or `task_loop action=start`) — put a worker on it.
+
+`action=get id=…` shows the full text plus a ready-to-paste `task_add` call; `action=add` without an `id` uses the first template (`readme-quickstart`). Once added they are ordinary tasks — adjust commands in the note to match your repo before dispatch.
+
 ## State and layout
 
 ```text
@@ -223,6 +233,7 @@ The skills are split so the common path stays small. `skills/task-loop.md` keeps
 |---|---|---|
 | `task_init` | Initialize the pool + `.gitignore` | — |
 | `task_add` | Add 1..N tasks; auto dedupe/ID/deps/acceptance | `items[]`, `source` |
+| `task_templates` | List / inspect / add the 10 starter task templates | `action`(list/get/add), `id` |
 | `task_status` | Global view and next-step suggestions | — |
 | `task_list` | Filter by status/priority/keyword | `status`, `priority`, `query` |
 | `task_show` | Full brief for one task; `timeline=true` adds events, test evidence + output tail, archive record | `task_id`, `timeline` |

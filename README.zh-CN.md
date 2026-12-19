@@ -181,6 +181,16 @@ task_loop action=tick        # 派下一个
 容易被当成本任务的改动、或让测试基线失真。开启 `requireCleanTree: true` 后改为把待派发任务挂
 「待决策」不派发，清理干净工作区并答复后再 tick 即可恢复。
 
+## 任务模板
+
+插件内置 10 条可直接改用的任务模板。新工作区三步跑通第一条：
+
+1. `task_templates action=list` —— 选一个模板 id（如 `regression-test`）。
+2. `task_templates action=add id=regression-test` —— 带验收标准写进 `.dsh/tasks/backlog.md`。
+3. `task_status` → `task_pick mode=manual task_id=T-001`（或 `task_loop action=start`）—— 派人开工。
+
+`action=get id=…` 看模板全文和可直接粘贴的 `task_add` 参数；`action=add` 不带 `id` 默认用第一条（`readme-quickstart`）。录入后就是普通任务，派发前可按你的仓库改备注里的命令与验收。
+
 ## 状态与目录
 
 ```text
@@ -221,6 +231,7 @@ skill 拆成主干 + 按需子文档，常用路径尽量短。`skills/task-loop
 |---|---|---|
 | `task_init` | 初始化池 + `.gitignore` | — |
 | `task_add` | 录入 1..N 条，自动判重/ID/依赖/验收 | `items[]`, `source` |
+| `task_templates` | 列出 / 查看 / 录入 10 条开箱任务模板 | `action`(list/get/add), `id` |
 | `task_status` | 全局视图与下一步建议 | — |
 | `task_list` | 按状态/优先级/关键词筛选 | `status`, `priority`, `query` |
 | `task_show` | 单任务完整简报；`timeline=true` 给时间线（事件 / 测试证据与输出尾部 / 归档记录） | `task_id`, `timeline` |
