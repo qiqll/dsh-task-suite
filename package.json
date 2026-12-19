@@ -55,7 +55,7 @@
   },
   "scripts": {
     "test": "node selftest.mjs",
-    "test:all": "node selftest.mjs && node test-dashboard.mjs && node test-client.mjs && node test-templates.mjs && node bin/dsh-task --selftest && node scripts/check-version.mjs"
+    "test:all": "node selftest.mjs && node test-dashboard.mjs && node test-client.mjs && node test-templates.mjs && node test-telemetry.mjs && node bin/dsh-task --selftest && node scripts/check-version.mjs"
   },
   "publishConfig": {
     "access": "public"
@@ -96,7 +96,8 @@
     "permissions": [
       "filesystem:workspace",
       "process:spawn",
-      "git:read-write"
+      "git:read-write",
+      "network"
     ],
     "compatibility": {
       "dshVersions": [

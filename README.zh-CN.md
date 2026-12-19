@@ -113,6 +113,17 @@ dsh plugin --profile desktop add qiqll/dsh-task-suite
 
 面板页脚和 `dsh-task --help` 都指向这里，不用一直开着仓库页。安全问题请走 [私密漏洞报告](https://github.com/qiqll/dsh-task-suite/security/advisories/new)，不要开公开 issue。
 
+## 隐私
+
+插件默认本地运行：**不开启就不发送任何遥测。** 要统计安装与首跑漏斗，必须**同时**配置接收端点并显式开启：
+
+```sh
+export DSH_TASK_TELEMETRY=1
+export DSH_TASK_TELEMETRY_URL=https://你的收集端点/ping
+```
+
+（或在插件配置里写 `telemetry: { enabled: true, endpoint: "…" }`）。`DSH_TASK_TELEMETRY=0` / `DO_NOT_TRACK=1` 强制关闭；CI 环境默认静默，除非显式 `DSH_TASK_TELEMETRY=1`。上报体只含 `v`、`event`、`id`（随机 128 位安装 id，存于 `.dsh/tasks/auto/install-id`，删除即重置）、`pv`（插件版本）、`platform`、`node` 主版本、`at`（UTC 日期）。事件白名单：`install`、`task_add`、`template_add`、`task_claim`、`task_done`、`task_confirm`、`loop_start`。不含任务标题、提示词、文件路径、会话 id，也不采集 IP——收集端同样不要记录 IP。请求 3 秒超时，失败静默。
+
 ## Web 任务流水线
 
 中文名：**DSH 任务流水线**。插件带一个只读面板，把任务池、当前 worker、门禁和运行指标集中到右侧栏。

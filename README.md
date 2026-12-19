@@ -113,6 +113,17 @@ Something broke, or the report contract let a bad change through? Open an [issue
 
 The dashboard footer and `dsh-task --help` both link here, so you do not have to keep the repo tab open. Security reports: please use [private vulnerability reporting](https://github.com/qiqll/dsh-task-suite/security/advisories/new) instead of a public issue.
 
+## Privacy
+
+The plugin is local by default: **no telemetry is sent unless you opt in.** For install and first-run funnel counts, telemetry stays off unless **both** a collector endpoint and an explicit opt-in are configured:
+
+```sh
+export DSH_TASK_TELEMETRY=1
+export DSH_TASK_TELEMETRY_URL=https://your-collector.example/ping
+```
+
+(or `telemetry: { enabled: true, endpoint: "…" }` in the plugin config). `DSH_TASK_TELEMETRY=0` / `DO_NOT_TRACK=1` force it off; CI stays silent unless forced with `DSH_TASK_TELEMETRY=1`. The payload has exactly `v`, `event`, `id` (random 128-bit install id stored at `.dsh/tasks/auto/install-id`; delete the file to reset), `pv` (plugin version), `platform`, `node` major, and `at` (UTC date). Event allowlist: `install`, `task_add`, `template_add`, `task_claim`, `task_done`, `task_confirm`, `loop_start`. It never carries task titles, prompts, file paths, session ids, or IP addresses — the collector must not log IPs either. Requests time out after 3 s and failures are ignored.
+
 ## Web dashboard
 
 **Task Pipeline** is a read-only dashboard that gathers the task pool, the current worker, the gates, and runtime metrics in the right sidebar.
