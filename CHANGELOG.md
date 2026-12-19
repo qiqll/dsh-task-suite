@@ -2,6 +2,26 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## 1.11.0 — 2026-12-20
+
+小步升级：**不装 better-sidebar 也能用，开箱有模板，漏斗可自愿上报。**
+
+- **面板不再依赖 better-sidebar（T-020）**：浮动「任务流水线」入口移到核心 `shell.overlay` 槽位，未安装 dsh-better-sidebar 时点击也能展开页内只读浮层；已安装且注入成功时仍优先打开右栏 tab，`registerTab` / `openTab` 抛错自动回退浮层。浮层补 `aria-modal`、Escape 关闭、焦点圈定与关闭后焦点归还；新增 `test-client.mjs`（5 项）。
+- **安装说明对齐真实入口（T-021）**：两个 README 的安装段改为应用内 Settings → Plugins 优先，写明目录卡片 `dsh plugin --profile web add dsh-task-suite` 会装到 web profile 的陷阱，并说明面板不依赖 better-sidebar（仅右栏 tab 需要）。
+- **任务模板（T-022）**：新增 `lib/templates.js`（10 条中文模板）与 `task_templates` 工具（`action=list/get/add`，`add` 直接入池并自动去重）；README 增加任务模板段与工具表。
+- **匿名遥测，默认关闭（T-023）**：新增 `lib/telemetry.js`。仅当 `DSH_TASK_TELEMETRY=1` 且配置 `DSH_TASK_TELEMETRY_URL`（或插件配置 `telemetry.enabled=true` + `telemetry.endpoint`）时发送；`DSH_TASK_TELEMETRY=0` / `DO_NOT_TRACK=1` / CI 关闭。上报体仅 `v / event / id / pv / platform / node / at`（随机 128 位安装 id，存于 `.dsh/tasks/auto/install-id`），不含任务标题、路径、会话与 IP；事件白名单 `install / task_add / template_add / task_claim / task_done / task_confirm / loop_start`。`package.json` 的 `dshWorkshop.permissions` 增加 `network`；README 中英增加 Privacy 段；新增 `test-telemetry.mjs`（4 项）。
+- **CI**：workflow 安装 pytest（先红后绿的 pytest 解析自测依赖它，之前 Ubuntu runner 上没有导致自测失败），并把 client / templates / telemetry 自测纳入检查。
+
+### 验证
+
+```text
+npm run test:all
+112 PASS（selftest 75 + dashboard 11 + client 5 + templates 4 + telemetry 4 + CLI 13）
+version-check: 1.11.0 一致
+```
+
+**没做**：竞品拆解与渠道归因、OMDSH / hrhgit / awesome 收录补齐（T-024 / T-025）；并行 worker、模型分级、`/task:reflect` 仍未开始。
+
 ## 1.10.0 — 2026-12-17
 
 小步升级：**验收债补课——错过预告的过期任务，不再多等一天。**

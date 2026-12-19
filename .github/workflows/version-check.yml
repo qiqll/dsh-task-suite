@@ -18,11 +18,27 @@ jobs:
         with:
           node-version: 20
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 安装 pytest（先红后绿自测的依赖）
+        run: python3 -m pip install pytest
+
       - name: 插件自测
         run: node selftest.mjs
 
       - name: 面板自测
         run: node test-dashboard.mjs
+
+      - name: 客户端自测
+        run: node test-client.mjs
+
+      - name: 模板自测
+        run: node test-templates.mjs
+
+      - name: 遥测自测
+        run: node test-telemetry.mjs
 
       - name: CLI 自测
         run: node bin/dsh-task --selftest
