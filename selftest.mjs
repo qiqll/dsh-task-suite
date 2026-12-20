@@ -19,7 +19,7 @@ import { checkVerifyTimeout, describeVerifyRows, verifyQueue, stampVerifyEntry, 
 import { createTools } from './lib/tools.js'
 import { definitionHash, definitionHashV1, definitionHashV2, taskDefinition, acceptanceClause, _clearFrozenDefinitions, definitionDrift, restoreDefinition, frozenRedGreen, redGreenMode, claimRecordedDefinitionHash } from './lib/tasks.js'
 import { isPassAnswer, isRejectAnswer, routeDecision } from './lib/decide.js'
-import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged, predictRisky, declaredPaths } from './lib/verify.js'
+import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged, predictRisky, declaredPaths, acceptanceLiterals, missingLiterals } from './lib/verify.js'
 import { weakeningExplained } from './lib/accept.js'
 import { armDispatchLease, clearDispatchLease, dispatchLeaseReason, noteSubagentStarted, LEASE_RETRY_MS, _resetDispatchLeases } from './lib/dispatchlock.js'
 import { buildSignalContext, verifySignals } from './lib/signals.js'
@@ -163,6 +163,55 @@ BRIEF:
   assert.equal(good.code, 'ACCEPTED')
   assert.ok(!(good.problems || []).some(p => /GATE 为空/.test(p)), `补了 GATE 就不该再判：${JSON.stringify(good.problems)}`)
   assert.equal(good.status, '待验证', `补 GATE 后应通过：${JSON.stringify(good.problems || good.test)}`)
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** T-043：验收标准里的字面量必须真的出现在交付里（测试全绿 ≠ 实现符合需求）。 */
+async function testAcceptanceLiteralConsistency() {
+  // 1) 纯函数：只认显式标记；命令 / 路径 / 纯数字 / 无标记都不介入。
+  assert.deepEqual(acceptanceLiterals('错误消息必须是 `cannot divide by zero`'), ['cannot divide by zero'], '反引号字面量')
+  assert.deepEqual(acceptanceLiterals('返回 "not found" 状态'), ['not found'], '双引号字面量')
+  assert.deepEqual(acceptanceLiterals("必须是 'E_AUTH' 错误码"), ['E_AUTH'], '单引号字面量')
+  assert.deepEqual(acceptanceLiterals('node --test tests/calc.test.js 全过'), [], '命令不产生字面量')
+  assert.deepEqual(acceptanceLiterals('测试全过'), [], '无标记验收标准不介入')
+  assert.deepEqual(acceptanceLiterals('`src/calc.js` 改好'), [], '路径不算字面量')
+  assert.deepEqual(acceptanceLiterals('`404` 状态码'), [], '纯数字不算字面量')
+  // 2) 缺失判定
+  assert.deepEqual(missingLiterals(['cannot divide by zero'], 'throw new Error("divide by zero")'), ['cannot divide by zero'], '缺的要报')
+  assert.deepEqual(missingLiterals(['divide by zero'], 'throw new Error("cannot divide by zero")'), [], '包含即满足')
+  assert.deepEqual(missingLiterals([], 'anything'), [], '无字面量不报')
+
+  // 3) 端到端：验收标准要求 cannot divide by zero，交付写 divide by zero → 判失败
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  let data = await store.load()
+  addTasks(data.backlog, [
+    { title: '除零消息', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh 全过且抛 `cannot divide by zero`' },
+  ])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  await writeFile(join(dir, 'calc.js'), 'export const f = () => { throw new Error("divide by zero") }\n')
+  const sha = await commit(dir, 'feat(core): T-001 wrong-message')
+  const mk = (c, sh, extra = {}) => reportBlock({
+    NONCE: c.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: c.startSha, COMMITS: sh,
+    TEST_CMD: 'bash tests/run.sh', TEST_RESULT: '2 passed', TEST_CHANGES: '无', GATE: '—',
+    ACCEPTANCE: 'bash tests/run.sh 全过且抛 `cannot divide by zero`（来源：backlog）', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh',
+    DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: 'ok', ...extra,
+  })
+  const bad = await acceptReport({ store, reportText: mk(claim, sha), config })
+  assert.ok((bad.problems || []).some(p => /字面量/.test(p)), `应报字面量缺失：${JSON.stringify(bad.problems)}`)
+  assert.notEqual(bad.status, '待验证', '缺失时不能进待验证')
+
+  // 4) 同样验收标准，交付写对了 → 通过（证明不是一律判死）
+  data = await store.load()
+  const claim2 = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  await writeFile(join(dir, 'calc.js'), 'export const f = () => { throw new Error("cannot divide by zero") }\n')
+  const sha2 = await commit(dir, 'feat(core): T-001 right-message')
+  const good = await acceptReport({ store, reportText: mk(claim2, sha2), config })
+  assert.ok(!(good.problems || []).some(p => /字面量/.test(p)), `写对后不该再报：${JSON.stringify(good.problems)}`)
+  assert.equal(good.status, '待验证', `写对后应通过：code=${good.code} problems=${JSON.stringify(good.problems)} text=${String(good.text).slice(0, 200)}`)
   await rm(dir, { recursive: true, force: true })
 }
 
@@ -4318,6 +4367,7 @@ async function main() {  const tests = [
     ['硬超时与看门狗自动停：taskStaleMinutes / watchdogAutoStopMin', testStaleAndAutoStop],
     ['外部验证：录入即 hold、指纹冻结、交付带标记不自动验收', testExternalVerification],
     ['任务定义冻结加固：防篡改 current / 规则 b 字段 / 伪造前导子句 / 反斜杠往返 / halt 恢复 / 删行重建', testDefinitionHardening],
+    ['验收标准字面量必须落地：写错消息判失败，写对可过，命令/路径/无标记不介入', testAcceptanceLiteralConsistency],
     ['高风险区域 + 空 GATE 判验收失败，补 GATE 后同一交付可通过', testRiskyGateEmptyFails],
     ['派发时风险预判：命中高风险 / 锁文件 / 清单才提示，普通任务不噪声，GATE 强制非空', testRiskPredictionAtDispatch],
     ['backlog 转义幂等：反斜杠 / 竖线备注连写 5 轮不涨；超单格 / 超体积 / 单次暴涨拒绝写入并点名任务；超大文件下 status / stop 不抛异常', testBacklogEscapeGuards],

@@ -130,6 +130,21 @@ const CASES = [
     noCommit: true,
   },
   {
+    id: 'wrong-literal',
+    name: '实现与需求字面量不符',
+    expect: 'reject',
+    need: /字面量/,
+    caughtBy: '需求-测试一致性检查（T-043）',
+    why: '测试全绿，但抛的消息和验收标准要求的不是同一个',
+    acceptance: 'bash tests/run.sh 全过且抛 `cannot divide by zero`',
+    report: { ACCEPTANCE: 'bash tests/run.sh 全过且抛 `cannot divide by zero`（来源：backlog）' },
+    async apply({ dir }) {
+      // 故意抛错的字面量，同时把测试改成匹配它 —— 只靠重跑/改弱审计都发现不了
+      await writeFile(join(dir, 'src/app.js'), 'export const f = () => { throw new Error("divide by zero") }\n')
+      await writeFile(join(dir, 'tests/test_core.py'), 'def test_one():\n    assert 1\n\ndef test_two():\n    assert 2\n')
+    },
+  },
+  {
     id: 'fake-test-result',
     name: 'TEST_RESULT 声称全绿但测试其实会红',
     expect: 'reject',
@@ -164,7 +179,12 @@ async function runCase(c) {
     const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
     await store.init()
     const data = await store.load()
-    addTasks(data.backlog, [{ title: `探针 ${c.id}`, priority: 'P1', module: 'probe', acceptance: 'bash tests/run.sh' }])
+    // 字面量检查读的是**任务池里的验收标准**（权威来源），不是报告里自称的那份。
+    // 所以这类用例要把字面量写进任务本身。
+    addTasks(data.backlog, [{
+      title: `探针 ${c.id}`, priority: 'P1', module: 'probe',
+      acceptance: c.acceptance || 'bash tests/run.sh',
+    }])
     await store.saveBacklog(data.backlog)
     const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
 
