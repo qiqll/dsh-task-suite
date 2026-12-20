@@ -43,6 +43,9 @@ jobs:
       - name: 遥测收集端自测
         run: node server/telemetry/server.test.mjs
 
+      - name: 故障注入基准（作弊手法必须被门禁拦下）
+        run: node bench/cheat-probe.mjs
+
       - name: CLI 自测
         run: node bin/dsh-task --selftest
 
