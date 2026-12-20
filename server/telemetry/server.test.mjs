@@ -160,9 +160,40 @@ try {
       assert.equal(after.events[event] - (before.events[event] || 0), 1, `missing ${event}`)
     }
   })
+  await test('deploy kit keeps the privacy promise (no access log, localhost only)', async () => {
+    const here = new URL('.', import.meta.url)
+    const read = name => readFile(new URL(name, here), 'utf8')
+    // Caddy: strip comments, then assert no `log` directive at all — a default access
+    // log would write the client address to disk and falsify the README.
+    const caddy = (await read('Caddyfile'))
+      .split('\n')
+      .filter(line => !/^\s*#/.test(line))
+      .join('\n')
+    assert.doesNotMatch(caddy, /^\s*log\b/m, 'Caddyfile must not enable an access log')
+    assert.doesNotMatch(caddy, /\blog\s+output\b/, 'no access-log output directive')
+    assert.match(caddy, /127\.0\.0\.1:8787/, 'proxies to the loopback collector')
+    assert.match(caddy, /Strict-Transport-Security/, 'HTTPS only')
+    // systemd: the unit must never bind a public interface.
+    const unit = await read('dsh-task-telemetry.service')
+    assert.match(unit, /--host 127\.0\.0\.1/)
+    assert.doesNotMatch(unit, /--host 0\.0\.0\.0/)
+    assert.match(unit, /EnvironmentFile=\/etc\/dsh-task-telemetry\.env/)
+    assert.match(unit, /^NoNewPrivileges=yes$/m)
+    assert.match(unit, /^ProtectSystem=strict$/m)
+    assert.match(unit, /^ReadWritePaths=\/var\/lib\/dsh-task-telemetry$/m)
+    // Env template must not ship a real token.
+    assert.match(await read('telemetry.env.example'), /^STATS_TOKEN=$/m)
+    // Deploy script: must generate a token, keep an existing one, and validate Caddy first.
+    const deploy = await read('deploy.sh')
+    assert.match(deploy, /openssl rand -hex 32/)
+    assert.match(deploy, /保留现有 STATS_TOKEN/)
+    assert.match(deploy, /caddy validate/)
+    // README ships the nginx variant; it must disable access logging too.
+    assert.match(await read('README.md'), /access_log off;/, 'nginx example must disable access logging')
+  })
 } finally {
   await app.close()
   await rm(dir, { recursive: true, force: true })
 }
 
-console.log(`test-telemetry-server: ${passed}/10 PASS`)
+console.log(`test-telemetry-server: ${passed}/11 PASS`)
