@@ -8,7 +8,7 @@ import { runProcess, gitText, shellQuote, cell, splitRow, writeText, readTailLin
 import { STATUS, renderBacklog } from './lib/markdown.js'
 import { TaskStore, normalizeConfig } from './lib/store.js'
 import { PROMPT_SECTION } from './index.js'
-import { addTasks, nextTask, claimTask, buildStatusReport, confirmTask, staleMs } from './lib/tasks.js'
+import { addTasks, nextTask, claimTask, buildStatusReport, confirmTask, staleMs, buildWorkerPrompt } from './lib/tasks.js'
 import { acceptReport } from './lib/accept.js'
 import { verifyTests, checkTestWeakening, parseFailures } from './lib/verify.js'
 import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog, watchdogThresholds, watchdogAdvisory, timeoutSummary } from './lib/loop.js'
@@ -19,7 +19,7 @@ import { checkVerifyTimeout, describeVerifyRows, verifyQueue, stampVerifyEntry, 
 import { createTools } from './lib/tools.js'
 import { definitionHash, definitionHashV1, definitionHashV2, taskDefinition, acceptanceClause, _clearFrozenDefinitions, definitionDrift, restoreDefinition, frozenRedGreen, redGreenMode, claimRecordedDefinitionHash } from './lib/tasks.js'
 import { isPassAnswer, isRejectAnswer, routeDecision } from './lib/decide.js'
-import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged } from './lib/verify.js'
+import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged, predictRisky, declaredPaths } from './lib/verify.js'
 import { weakeningExplained } from './lib/accept.js'
 import { armDispatchLease, clearDispatchLease, dispatchLeaseReason, noteSubagentStarted, LEASE_RETRY_MS, _resetDispatchLeases } from './lib/dispatchlock.js'
 import { buildSignalContext, verifySignals } from './lib/signals.js'
@@ -78,6 +78,92 @@ const results = []
 function check(name, fn) {
   try { fn(); results.push({ name, ok: true }) }
   catch (error) { results.push({ name, ok: false, error: String(error?.message ?? error) }) }
+}
+
+/** T-042 P1：风险预判要影响派发，而不只是验收打标记。 */
+async function testRiskPredictionAtDispatch() {
+  // 1) 纯函数：命中高风险 / 锁文件 / 清单，普通路径不误报。
+  const hit = predictRisky(['auth/login.js', 'package-lock.json', 'lib/accept.js', 'server/telemetry/server.mjs'])
+  assert.deepEqual(hit.files.sort(), ['auth/login.js', 'package-lock.json'], `只认命中的：${hit.files}`)
+  assert.match(hit.hits.join(' '), /auth/, '要给出命中原因')
+  assert.match(hit.hits.join(' '), /依赖锁文件/, '锁文件原因')
+  // .js / .mjs 源码不等于高风险：避免把日常改代码全标成高风险（误报会让提示变成噪声）。
+  assert.equal(predictRisky(['lib/accept.js', 'server/telemetry/server.mjs', 'docs/readme.md']).files.length, 0, '普通源码不得误报')
+  assert.equal(predictRisky([]).files.length, 0, '空输入返回空')
+  assert.equal(predictRisky(['package.json']).files.length, 1, '清单文件算线索（依赖段仍由验收侧判）')
+
+  // 2) 声明路径抽取：备注的「涉及文件」子句 + 反引号路径，去重且不吞正常词。
+  const decl = declaredPaths({ title: '修复登录', note: '涉及文件：auth/login.js, lib/util.js；补充：`lib/verify.js` 也要动' })
+  assert.deepEqual(decl.sort(), ['auth/login.js', 'lib/util.js', 'lib/verify.js'], `声明路径抽取：${decl}`)
+  assert.equal(declaredPaths({ title: '改文档', note: '只调文案' }).length, 0, '没有路径线索时不得凭空造')
+
+  // 3) prompt：命中时出现高风险预判段，且要求 GATE 非空。
+  const riskyTask = { id: 'T-900', title: '改鉴权', priority: 'P1', module: '验收', note: '涉及文件：auth/login.js；验收：node selftest.mjs' }
+  const riskyPrompt = buildWorkerPrompt({ task: riskyTask, cwd: '/tmp/x', startSha: 'abc1234', dirty: [], nonce: 'NONCE1' })
+  assert.match(riskyPrompt, /高风险预判/, '命中高风险时必须提示')
+  assert.match(riskyPrompt, /GATE 不得为空/, '必须要求 GATE 非空')
+  assert.match(riskyPrompt, /auth\/login\.js/, '要点名命中的文件')
+
+  // 4) prompt：普通任务不出现该段（不能给所有任务加噪声）。
+  const plainTask = { id: 'T-901', title: '改文案', priority: 'P3', module: '文档', note: '涉及文件：docs/readme.md' }
+  const plainPrompt = buildWorkerPrompt({ task: plainTask, cwd: '/tmp/x', startSha: 'abc1234', dirty: [], nonce: 'NONCE2' })
+  assert.doesNotMatch(plainPrompt, /高风险预判/, '普通任务不得加噪声')
+  assert.match(plainPrompt, /NONCE2/, '口令仍在')
+}
+
+/** T-042 P1 验收：真正命中高风险路径且 GATE 为空时，判验收失败（不是只提示）。 */
+async function testRiskyGateEmptyFails() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '改鉴权', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  // 提交到高风险路径：auth/ 命中 RISKY_RE。
+  await sh(dir, 'mkdir -p auth && echo "x" > auth/login.js')
+  const sha = await commit(dir, 'feat(core): T-001 auth')
+  const mk = gate => `=== TASK-AUTO REPORT ===
+NONCE: ${claim.nonce}
+RESULT: DONE
+TASK: T-001
+START_SHA: ${claim.startSha}
+COMMITS: ${sha}
+TEST_CMD: bash tests/run.sh
+TEST_RESULT: 基线 1 passed, 0 failed → 交付后 1 passed, 0 failed；既有失败：—
+TEST_CHANGES: 无
+GATE: ${gate}
+ACCEPTANCE: bash tests/run.sh（来源：backlog）
+ASSUMPTIONS: —
+DECISION: —
+BLOCKER: —
+DERIVED:
+BRIEF:
+改了鉴权。
+=== END REPORT ===`
+
+  // 1) GATE 为空 → 验收失败，任务回待开始，备注写明原因。
+  const bad = await acceptReport({ store, reportText: mk('—'), rollback: false, config: { testTimeoutSec: 900, maxDerivedPerParent: 3, maxDerivedDepth: 2 } })
+  assert.equal(bad.code, 'ACCEPTED')
+  assert.ok(bad.problems && bad.problems.some(p => /GATE 为空/.test(p)), `空 GATE 必须判失败：${JSON.stringify(bad.problems)}`)
+  assert.notEqual(bad.status, '待验证', '空 GATE 不能进待验证')
+  const after = await store.load()
+  assert.match(after.backlog.tasks[0].note, /GATE 为空/, '原因要落进备注')
+
+  // 2) 补上 GATE 后重交 → 通过（证明不是把高风险任务一律判死）。
+  const claim2 = await claimTask({ store, backlog: after.backlog, task: after.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  await sh(dir, 'echo "y" >> auth/login.js')   // 空提交不算改动，必须真改一个文件
+  const sha2 = await commit(dir, 'feat(core): T-001 auth followup')
+  const good = await acceptReport({
+    store,
+    reportText: mk('code-reviewer H×0 M×0；已核对兼容性：login.js 只新增可选参数，旧调用不受影响；security-analyst 未涉及').replace(claim.nonce, claim2.nonce).replace(sha, sha2),
+    rollback: false,
+    config: { testTimeoutSec: 900, maxDerivedPerParent: 3, maxDerivedDepth: 2 },
+  })
+  assert.equal(good.code, 'ACCEPTED')
+  assert.ok(!(good.problems || []).some(p => /GATE 为空/.test(p)), `补了 GATE 就不该再判：${JSON.stringify(good.problems)}`)
+  assert.equal(good.status, '待验证', `补 GATE 后应通过：${JSON.stringify(good.problems || good.test)}`)
+  await rm(dir, { recursive: true, force: true })
 }
 
 async function testBacklogStore() {
@@ -4232,6 +4318,8 @@ async function main() {  const tests = [
     ['硬超时与看门狗自动停：taskStaleMinutes / watchdogAutoStopMin', testStaleAndAutoStop],
     ['外部验证：录入即 hold、指纹冻结、交付带标记不自动验收', testExternalVerification],
     ['任务定义冻结加固：防篡改 current / 规则 b 字段 / 伪造前导子句 / 反斜杠往返 / halt 恢复 / 删行重建', testDefinitionHardening],
+    ['高风险区域 + 空 GATE 判验收失败，补 GATE 后同一交付可通过', testRiskyGateEmptyFails],
+    ['派发时风险预判：命中高风险 / 锁文件 / 清单才提示，普通任务不噪声，GATE 强制非空', testRiskPredictionAtDispatch],
     ['backlog 转义幂等：反斜杠 / 竖线备注连写 5 轮不涨；超单格 / 超体积 / 单次暴涨拒绝写入并点名任务；超大文件下 status / stop 不抛异常', testBacklogEscapeGuards],
     ['上下文丢失再定向：系统提示一行指引 + task_status 恢复锚点（任务 / phase / nonce / 已交付数）', testContextRecoveryAnchor],
     ['writeText 原子写：成功内容完整 / 失败原文件不变且临时文件不残留 / 连续与并发写不泄漏', testWriteTextAtomic],
