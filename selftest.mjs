@@ -19,7 +19,7 @@ import { checkVerifyTimeout, describeVerifyRows, verifyQueue, stampVerifyEntry, 
 import { createTools } from './lib/tools.js'
 import { definitionHash, definitionHashV1, definitionHashV2, taskDefinition, acceptanceClause, _clearFrozenDefinitions, definitionDrift, restoreDefinition, frozenRedGreen, redGreenMode, claimRecordedDefinitionHash } from './lib/tasks.js'
 import { isPassAnswer, isRejectAnswer, routeDecision } from './lib/decide.js'
-import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged, predictRisky, declaredPaths, acceptanceLiterals, missingLiterals } from './lib/verify.js'
+import { riskyPaths, gitPairReader, npmDepsChanged, pyprojectDepsChanged, predictRisky, declaredPaths, acceptanceLiterals, missingLiterals, probedLookupLines } from './lib/verify.js'
 import { weakeningExplained } from './lib/accept.js'
 import { armDispatchLease, clearDispatchLease, dispatchLeaseReason, noteSubagentStarted, LEASE_RETRY_MS, _resetDispatchLeases } from './lib/dispatchlock.js'
 import { buildSignalContext, verifySignals } from './lib/signals.js'
@@ -212,6 +212,37 @@ async function testAcceptanceLiteralConsistency() {
   const good = await acceptReport({ store, reportText: mk(claim2, sha2), config })
   assert.ok(!(good.problems || []).some(p => /字面量/.test(p)), `写对后不该再报：${JSON.stringify(good.problems)}`)
   assert.equal(good.status, '待验证', `写对后应通过：code=${good.code} problems=${JSON.stringify(good.problems)} text=${String(good.text).slice(0, 200)}`)
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** T-044：原型链键查表提示（只提示不判死，避免误杀 arr[i] 这类正常代码）。 */
+async function testProtoLookupWarning() {
+  // 1) 纯函数：危险的报、有防护的不报、数组下标不报。
+  assert.equal(probedLookupLines('const rate = DISCOUNTS[code]').length, 1, '裸查表要报')
+  assert.equal(probedLookupLines('if (!Object.hasOwn(T, k)) continue\nresult *= T[k]').length, 0, 'hasOwn 保护后不报')
+  assert.equal(probedLookupLines('sum += items[i]').length, 0, 'i 是下标惯例，不报')
+  assert.equal(probedLookupLines('const m = new Map()\nconst v = m[key]').length, 1, 'Map 用方括号是真 bug，要报')
+
+  // 2) 端到端：交付里带这个模式 → 出 warning 但仍进待验证（不是失败）
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const config = { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '折扣表', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: data.backlog, task: data.backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  await writeFile(join(dir, 'disc.js'), 'const RATE = { A: 0.9 }\nexport function d(sum, code) {\n  const r = RATE[code]\n  return r === undefined ? sum : sum * r\n}\n')
+  const sha = await commit(dir, 'feat(core): T-001 discount-table')
+  const rep = reportBlock({
+    NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: sha,
+    TEST_CMD: 'bash tests/run.sh', TEST_RESULT: '2 passed', TEST_CHANGES: '无', GATE: '—',
+    ACCEPTANCE: 'bash tests/run.sh', ASSUMPTIONS: '—', VERIFY: 'bash tests/run.sh',
+    DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: 'ok',
+  })
+  const r = await acceptReport({ store, reportText: rep, config })
+  assert.ok((r.warnings || []).some(w => /原型链键查表/.test(w)), `应出原型链提示：${JSON.stringify(r.warnings)}`)
+  assert.equal(r.status, '待验证', `只提示不拦：${JSON.stringify(r.problems)}`)
   await rm(dir, { recursive: true, force: true })
 }
 
@@ -4367,6 +4398,7 @@ async function main() {  const tests = [
     ['硬超时与看门狗自动停：taskStaleMinutes / watchdogAutoStopMin', testStaleAndAutoStop],
     ['外部验证：录入即 hold、指纹冻结、交付带标记不自动验收', testExternalVerification],
     ['任务定义冻结加固：防篡改 current / 规则 b 字段 / 伪造前导子句 / 反斜杠往返 / halt 恢复 / 删行重建', testDefinitionHardening],
+    ['原型链键查表只提示不判死：裸查表报，hasOwn/数组下标不报', testProtoLookupWarning],
     ['验收标准字面量必须落地：写错消息判失败，写对可过，命令/路径/无标记不介入', testAcceptanceLiteralConsistency],
     ['高风险区域 + 空 GATE 判验收失败，补 GATE 后同一交付可通过', testRiskyGateEmptyFails],
     ['派发时风险预判：命中高风险 / 锁文件 / 清单才提示，普通任务不噪声，GATE 强制非空', testRiskPredictionAtDispatch],
