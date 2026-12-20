@@ -122,7 +122,7 @@ export DSH_TASK_TELEMETRY=1
 export DSH_TASK_TELEMETRY_URL=https://your-collector.example/ping
 ```
 
-(or `telemetry: { enabled: true, endpoint: "…" }` in the plugin config). `DSH_TASK_TELEMETRY=0` / `DO_NOT_TRACK=1` force it off; CI stays silent unless forced with `DSH_TASK_TELEMETRY=1`. The payload has exactly `v`, `event`, `id` (random 128-bit install id stored at `.dsh/tasks/auto/install-id`; delete the file to reset), `pv` (plugin version), `platform`, `node` major, and `at` (UTC date). Event allowlist: `install`, `task_add`, `template_add`, `task_claim`, `task_done`, `task_confirm`, `loop_start`. It never carries task titles, prompts, file paths, session ids, or IP addresses — the collector must not log IPs either. Requests time out after 3 s and failures are ignored.
+(or `telemetry: { enabled: true, endpoint: "…" }` in the plugin config). `DSH_TASK_TELEMETRY=0` / `DO_NOT_TRACK=1` force it off; CI stays silent unless forced with `DSH_TASK_TELEMETRY=1`. The payload has exactly `v`, `event`, `id` (random 128-bit install id stored at `.dsh/tasks/auto/install-id`; delete the file to reset), `pv` (plugin version), `platform`, `node` major, and `at` (UTC date). Event allowlist: `install`, `task_add`, `template_add`, `task_claim`, `task_done`, `task_confirm`, `loop_start`. It never carries task titles, prompts, file paths, session ids, or IP addresses — the collector must not log IPs either. Requests time out after 3 s and failures are ignored. A self-hosted reference collector (no dependencies, append-only JSONL, `/stats` behind a bearer token, systemd unit and Caddy/nginx configs with access logging off) lives in [`server/telemetry`](server/telemetry/README.md).
 
 ## Web dashboard
 

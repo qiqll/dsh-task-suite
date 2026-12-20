@@ -1,0 +1,36 @@
+[Unit]
+Description=dsh-task-suite anonymous telemetry collector
+Documentation=https://github.com/qiqll/dsh-task-suite/blob/main/server/telemetry/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=telemetry
+Group=telemetry
+WorkingDirectory=/opt/dsh-task-suite/server/telemetry
+EnvironmentFile=/etc/dsh-task-telemetry.env
+ExecStart=/usr/bin/node /opt/dsh-task-suite/server/telemetry/server.mjs --dir /var/lib/dsh-task-telemetry --host 127.0.0.1 --port 8787 --retention-days 180
+
+# The collector only appends to one directory and needs nothing else.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ReadWritePaths=/var/lib/dsh-task-telemetry
+UMask=0077
+
+Restart=on-failure
+RestartSec=5s
+SyslogIdentifier=dsh-task-telemetry
+
+[Install]
+WantedBy=multi-user.target

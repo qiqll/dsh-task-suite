@@ -40,6 +40,9 @@ jobs:
       - name: 遥测自测
         run: node test-telemetry.mjs
 
+      - name: 遥测收集端自测
+        run: node server/telemetry/server.test.mjs
+
       - name: CLI 自测
         run: node bin/dsh-task --selftest
 

@@ -1,0 +1,47 @@
+# Caddyfile — anonymous telemetry collector for dsh-task-suite
+#
+# The point of this file: NO `log` directive anywhere. Caddy's default is to write an
+# access log with the client address, which would falsify the privacy claim in the README.
+# If you need request debugging, do it with `caddy validate` and `journalctl -u caddy`,
+# not by turning on access logs for this site.
+#
+# Replace telemetry.example.com with your domain, then:
+#   sudo caddy validate --config /etc/caddy/Caddyfile
+#   sudo systemctl reload caddy
+
+telemetry.example.com {
+	encode zstd gzip
+
+	# Health checks stay cheap and unauthenticated.
+	handle /healthz {
+		reverse_proxy 127.0.0.1:8787
+	}
+
+	# Ingest. Small bodies only; the service enforces the same limit.
+	handle /v1/ping {
+		request_body {
+			max_size 4KB
+		}
+		reverse_proxy 127.0.0.1:8787 {
+			# Rate limiting needs the real client, but the hop is used in memory only.
+			header_up X-Forwarded-For {remote_host}
+		}
+	}
+
+	# Aggregates; the service checks the bearer token.
+	handle /stats {
+		reverse_proxy 127.0.0.1:8787
+	}
+
+	# Anything else is not part of the contract.
+	handle {
+		respond 404
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+}

@@ -28,7 +28,8 @@
     "README.md",
     "README.zh-CN.md",
     "SECURITY.md",
-    "LICENSE"
+    "LICENSE",
+    "server/telemetry/*"
   ],
   "keywords": [
     "dsh-plugin",
@@ -55,7 +56,8 @@
   },
   "scripts": {
     "test": "node selftest.mjs",
-    "test:all": "node selftest.mjs && node test-dashboard.mjs && node test-client.mjs && node test-templates.mjs && node test-telemetry.mjs && node bin/dsh-task --selftest && node scripts/check-version.mjs"
+    "test:all": "node selftest.mjs && node test-dashboard.mjs && node test-client.mjs && node test-templates.mjs && node test-telemetry.mjs && node server/telemetry/server.test.mjs && node bin/dsh-task --selftest && node scripts/check-version.mjs",
+    "test:telemetry-server": "node server/telemetry/server.test.mjs"
   },
   "publishConfig": {
     "access": "public"
