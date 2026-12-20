@@ -6,3 +6,6 @@ node_modules/
 # Python
 __pycache__/
 *.pyc
+
+# A/B 实验产物（bench/ab-experiment 生成，不入库）
+.abtest/
