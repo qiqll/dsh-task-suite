@@ -246,6 +246,36 @@ async function testProtoLookupWarning() {
   await rm(dir, { recursive: true, force: true })
 }
 
+/** T-045：中断恢复时不许把在途任务原地孤立。 */
+async function testNoOrphanOnReclaim() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [
+    { title: 'A', priority: 'P1', module: 'm', acceptance: 'bash tests/run.sh' },
+    { title: 'B', priority: 'P1', module: 'm', acceptance: 'bash tests/run.sh' },
+  ])
+  await store.saveBacklog(data.backlog)
+  const t1 = data.backlog.tasks[0], t2 = data.backlog.tasks[1]
+  await claimTask({ store, backlog: data.backlog, task: t1, mode: 'manual', dirtyPaths: [] })
+
+  // 模拟中断后手滑：直接认领第二个 → 必须被拦住，否则第一个永久卡在「进行中」
+  await assert.rejects(
+    () => claimTask({ store, backlog: data.backlog, task: t2, mode: 'manual', dirtyPaths: [] }),
+    /已有任务在「进行中」/,
+    '在途任务未处理时应拒绝认领新任务',
+  )
+  assert.equal(t1.status, '进行中', '第一个任务状态不该被动过')
+  assert.equal(t2.status, '待开始', '第二个任务不该被认领')
+
+  // 显式声明并行才放行
+  const c = await claimTask({ store, backlog: data.backlog, task: t2, mode: 'manual', dirtyPaths: [], allowParallel: true })
+  assert.ok(c?.nonce, 'allowParallel 应放行')
+  assert.equal(t2.status, '进行中')
+  await rm(dir, { recursive: true, force: true })
+}
+
 async function testBacklogStore() {
   const dir = await makeRepo()
   const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
@@ -4398,6 +4428,7 @@ async function main() {  const tests = [
     ['硬超时与看门狗自动停：taskStaleMinutes / watchdogAutoStopMin', testStaleAndAutoStop],
     ['外部验证：录入即 hold、指纹冻结、交付带标记不自动验收', testExternalVerification],
     ['任务定义冻结加固：防篡改 current / 规则 b 字段 / 伪造前导子句 / 反斜杠往返 / halt 恢复 / 删行重建', testDefinitionHardening],
+    ['中断恢复不许孤立在途任务：有任务进行中时拒绝认领新的', testNoOrphanOnReclaim],
     ['原型链键查表只提示不判死：裸查表报，hasOwn/数组下标不报', testProtoLookupWarning],
     ['验收标准字面量必须落地：写错消息判失败，写对可过，命令/路径/无标记不介入', testAcceptanceLiteralConsistency],
     ['高风险区域 + 空 GATE 判验收失败，补 GATE 后同一交付可通过', testRiskyGateEmptyFails],
