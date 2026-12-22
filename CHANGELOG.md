@@ -2,6 +2,41 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## 1.12.0 — 2026-12-22
+
+小步升级：**三道新门禁全部来自实测发现，不是设计出来的。**
+
+这一版没有拍脑袋加功能。我们用 A/B 实验把自己的插件和纯对话对比了四轮，每轮都记录了插件输掉的地方，然后把输掉的漏洞补成门禁。
+
+- **需求-测试一致性检查（T-043）**：验收标准里用反引号/引号标出的字面量（如 `` `cannot divide by zero` ``）必须真的出现在交付的代码里。抓的是「测试全绿但实现和需求不是一回事」——改弱审计看测试改没改，真实重跑看测试红不红，但没人看测试本身对不对。只在验收标准显式标了字面量时生效，`测试全过` 这类普通任务完全不介入；命令、路径、纯数字都排除，避免误报。
+- **原型链键查表提示（T-044）**：`TABLE[key]` 遇到 `toString` 会拿到 `Object.prototype` 上的函数而不是 `undefined`，于是 `if (x === undefined) continue` 拦不住，金额会算出 `NaN`。这个 bug 是实验里插件组自己写出来的，纯对话组反而避开了——所以补成提示。**只提示不判失败**：静态扫描分不清 `arr[i]` 和 `TABLE[userInput]`，我们实测全库扫 8586 行有 20 处误报，硬判会误杀正常代码；因此限定本次改动的行、`i/j/idx` 这类下标惯例放行、同表前 3 行内有 `Object.hasOwn` 保护则不报。
+- **中断恢复不许孤立在途任务（T-045）**：`claimTask` 以前不检查是否有任务在进行中。中断后再认领新任务会直接放行，后果是旧任务永久卡在「进行中」——代码已提交、测试已过，但 `current.json` 只记得最后一个，它再也没人验收。现在会拒绝并提示「请先处理它」，要并行必须显式传 `allowParallel`。
+- **故障注入基准（`bench/cheat-probe.mjs`）**：9 种作弊手法对应 9 道门禁，每条都要求**被预期的那道门禁**拦下（只拦下不算数，拦错了门禁也不算数），并带一个诚实对照组必须正常放行。`npm run test:all` 和 CI 都会跑它，任何门禁退化立刻红。
+- **工程对比评测器（`bench/h-judge.mjs`）**：用隐藏测试给交付打分，不看交付自己的测试——否则等于让考生自己出题。
+- **自托管遥测收集端（`server/telemetry/`）**：零依赖参考实现，默认监听回环、无访问日志、`/stats` 需鉴权、token 不落模板；附 systemd 单元、Caddyfile、部署脚本与隐私断言测试。
+
+### 实测文档（这几份是这一版的另一半价值）
+
+- `docs/launch/ab-experiment.md` — 四轮 A/B 的完整记录，**包括插件输掉的两次**，以及我自己三次判断错误的修正过程。
+- `docs/launch/throughput-vs-quality.md` — 六模块工程实测。「吞吐更快」「bug 更少」两个卖点**都没有得到支持**（5.1 分钟 vs 74 分钟、都是 0 bug），文档如实写了这个结论，并把定位改为「可交接」。
+- `docs/launch/quantified-comparison.md` — 可复现的量化对比，纠正了「字节 vs 字符」单位不一致会伪造出 1/35 优势的陷阱。
+- `docs/research/2026-12-20-competitive-teardown.md` — 竞品拆解，结论是真正的同赛道对手是 `dsh-agent-team-playbook`。
+
+### 验证
+
+```text
+npm run test:all
+test-dashboard: 11/11 PASS
+test-client: 5/5 PASS
+test-templates: 4/4 PASS
+test-telemetry: 4/4 PASS
+test-telemetry-server: 11/11 PASS
+selftest: 13/13 PASS
+version-check: 1.12.0 一致
+作弊手法：拦住 9 / 9 = 100%
+对照组（诚实交付）：正常放行 ✅
+```
+
 ## 1.11.0 — 2026-12-20
 
 小步升级：**不装 better-sidebar 也能用，开箱有模板，漏斗可自愿上报。**
