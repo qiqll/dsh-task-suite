@@ -5,13 +5,13 @@ import { fileURLToPath } from 'node:url'
 import assert from 'node:assert'
 import { access } from 'node:fs/promises'
 import { runProcess, gitText, shellQuote, cell, splitRow, writeText, readTailLines, mapLimit } from './lib/util.js'
-import { STATUS, renderBacklog } from './lib/markdown.js'
+import { STATUS, renderBacklog, parseBacklog } from './lib/markdown.js'
 import { TaskStore, normalizeConfig } from './lib/store.js'
 import { PROMPT_SECTION } from './index.js'
-import { addTasks, nextTask, claimTask, buildStatusReport, confirmTask, staleMs, buildWorkerPrompt } from './lib/tasks.js'
+import { addTasks, nextTask, claimTask, readyTasks, planBatches, benefitCounts, benefitTargets, buildStatusReport, confirmTask, staleMs, buildWorkerPrompt } from './lib/tasks.js'
 import { acceptReport } from './lib/accept.js'
 import { verifyTests, checkTestWeakening, parseFailures } from './lib/verify.js'
-import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog, watchdogThresholds, watchdogAdvisory, timeoutSummary } from './lib/loop.js'
+import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog, watchdogThresholds, watchdogAdvisory, timeoutSummary, loopSummary } from './lib/loop.js'
 import { tickCheck } from './lib/tickcheck.js'
 import { heartbeatDecision, isTaskHeartbeat, registerHeartbeatGate, HEARTBEAT_MARKER, recordHeartbeat, heartbeatStats } from './lib/heartbeat.js'
 import { currentWork } from './lib/tasks.js'
@@ -274,6 +274,66 @@ async function testNoOrphanOnReclaim() {
   assert.ok(c?.nonce, 'allowParallel 应放行')
   assert.equal(t2.status, '进行中')
   await rm(dir, { recursive: true, force: true })
+}
+
+/** T-039：重复的 `## P1` 分节不能把第二节的任务吞掉。 */
+async function testDuplicatePrioritySections() {
+  const doc = `# Backlog
+
+## P1
+
+| ID | 任务 | 模块 | 状态 | 依赖 | 备注 |
+|----|------|------|------|------|------|
+| T-001 | 任务一 | m | 待开始 | — | — |
+
+## P1
+
+| ID | 任务 | 模块 | 状态 | 依赖 | 备注 |
+|----|------|------|------|------|------|
+| T-002 | 任务二 | m | 待开始 | — | — |
+`
+  const parsed = parseBacklog(doc)
+  assert.deepEqual(parsed.tasks.map(t => t.id), ['T-001', 'T-002'], '两个分节的任务都要解析出来')
+  // 写回后必须合成一份，否则任务会被写两遍、下一轮解析变双份。
+  const written = renderBacklog(parsed)
+  assert.equal((written.match(/^## P1$/gm) || []).length, 1, '写回后只剩一个 P1 分节')
+  assert.deepEqual(parseBacklog(written).tasks.map(t => t.id), ['T-001', 'T-002'], '往返后任务不丢不重')
+}
+
+/** T-039：停机摘要要带上 backlog 体积告警。 */
+async function testLoopSummarySizeWarning() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: 'A', priority: 'P1', module: 'm', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const loaded = await store.load()
+  assert.ok(!/体积/.test(loopSummary({ store, data: loaded })), '正常体积不该出现告警')
+  const fake = { ...loaded, backlog: { ...loaded.backlog, bytes: 3 * 1024 * 1024 } }
+  assert.ok(/⚠ backlog 体积/.test(loopSummary({ store, data: fake })), '超限时停机摘要必须告警')
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** P2：有利关系排序——同优先级里被更多任务标成「有利」的先选中。 */
+async function testBenefitOrdering() {
+  const mk = (id, note = '—') => ({ id, title: id, priority: 'P1', module: 'm', status: '待开始', deps: '—', note })
+  const backlog = {
+    tasks: [mk('T-001', '有利：T-003'), mk('T-002', '有利：T-003'), mk('T-003'), mk('T-004')],
+    decisions: [], blockers: [],
+  }
+  assert.deepEqual(benefitTargets('有利：T-003、T-004'), ['T-003', 'T-004'])
+  assert.deepEqual(benefitTargets('写清楚：有利：T-002；原因见文档'), ['T-002'])
+  const b = benefitCounts(backlog)
+  assert.equal(b.get('T-003'), 2)
+  assert.equal(nextTask(backlog, []).task.id, 'T-003', '被 2 个任务标有利的 T-003 应先选中')
+  // 同分必须稳定：不引入有利子句时不得改变原有顺序。
+  const plain = { tasks: [mk('T-001'), mk('T-002'), mk('T-003')], decisions: [], blockers: [] }
+  assert.deepEqual(readyTasks(plain, []).ready.map(t => t.id), ['T-001', 'T-002', 'T-003'])
+  // 有利只影响同优先级，不越级。
+  const mixed = { tasks: [mk('T-001', '有利：T-003'), { ...mk('T-002'), priority: 'P0' }, mk('T-003')], decisions: [], blockers: [] }
+  assert.equal(nextTask(mixed, []).task.id, 'T-002')
+  assert.deepEqual(planBatches(backlog, []).slice(0, 2).map(t => [t.id, t.benefit]), [['T-003', 2], ['T-001', 0]])
 }
 
 async function testBacklogStore() {
@@ -4429,6 +4489,9 @@ async function main() {  const tests = [
     ['外部验证：录入即 hold、指纹冻结、交付带标记不自动验收', testExternalVerification],
     ['任务定义冻结加固：防篡改 current / 规则 b 字段 / 伪造前导子句 / 反斜杠往返 / halt 恢复 / 删行重建', testDefinitionHardening],
     ['中断恢复不许孤立在途任务：有任务进行中时拒绝认领新的', testNoOrphanOnReclaim],
+    ['重复优先级分节：第二节的任务不被吞、写回合并成一份', testDuplicatePrioritySections],
+    ['停机摘要带 backlog 体积告警：正常不报、超限必报', testLoopSummarySizeWarning],
+    ['有利关系排序：同优先级内被引用多的先选中，同分稳定、不越级', testBenefitOrdering],
     ['原型链键查表只提示不判死：裸查表报，hasOwn/数组下标不报', testProtoLookupWarning],
     ['验收标准字面量必须落地：写错消息判失败，写对可过，命令/路径/无标记不介入', testAcceptanceLiteralConsistency],
     ['高风险区域 + 空 GATE 判验收失败，补 GATE 后同一交付可通过', testRiskyGateEmptyFails],
