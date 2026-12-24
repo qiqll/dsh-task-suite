@@ -5,10 +5,10 @@ import { fileURLToPath } from 'node:url'
 import assert from 'node:assert'
 import { access } from 'node:fs/promises'
 import { runProcess, gitText, shellQuote, cell, splitRow, writeText, readTailLines, mapLimit } from './lib/util.js'
-import { STATUS, renderBacklog, parseBacklog } from './lib/markdown.js'
+import { STATUS, renderBacklog, parseBacklog, auditBacklogText } from './lib/markdown.js'
 import { TaskStore, normalizeConfig } from './lib/store.js'
 import { PROMPT_SECTION } from './index.js'
-import { addTasks, nextTask, claimTask, readyTasks, planBatches, benefitCounts, benefitTargets, buildStatusReport, confirmTask, staleMs, buildWorkerPrompt } from './lib/tasks.js'
+import { addTasks, nextTask, claimTask, readyTasks, planBatches, benefitCounts, benefitTargets, danglingBenefits, buildStatusReport, confirmTask, staleMs, buildWorkerPrompt } from './lib/tasks.js'
 import { acceptReport } from './lib/accept.js'
 import { verifyTests, checkTestWeakening, parseFailures } from './lib/verify.js'
 import { mergeInbox, startLoop, loopTick, stopLoop, haltLoop, resumeHalted, requeueHalted, inspectWatchdog, checkWatchdog, watchdogThresholds, watchdogAdvisory, timeoutSummary, loopSummary } from './lib/loop.js'
@@ -334,6 +334,59 @@ async function testBenefitOrdering() {
   const mixed = { tasks: [mk('T-001', '有利：T-003'), { ...mk('T-002'), priority: 'P0' }, mk('T-003')], decisions: [], blockers: [] }
   assert.equal(nextTask(mixed, []).task.id, 'T-002')
   assert.deepEqual(planBatches(backlog, []).slice(0, 2).map(t => [t.id, t.benefit]), [['T-003', 2], ['T-001', 0]])
+}
+
+/** T-047：同一 ID 出现在两个优先级分节，后一条永远选不到——必须在写盘前拒绝。 */
+async function testDuplicateTaskIdRejected() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: '甲', priority: 'P1', module: 'm', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  // 手工造一个跨优先级重复的 backlog：模拟合并 / 手改后的真实坏文件。
+  // P2 标题带后缀（`## P2 — 增强 / 技术债`），按行首定位后把重复行插进它下面。
+  const raw = await readFile(store.backlogPath, 'utf8')
+  const lines = raw.split('\n')
+  const at = lines.findIndex(l => /^##\s+P2(\s|$)/.test(l))
+  assert.ok(at >= 0, '模板里应有 P2 分节')
+  lines.splice(at + 1, 0, '', '| ID | 任务 | 模块 | 状态 | 依赖 | 备注 |', '|----|------|------|------|------|------|', '| T-001 | 乙 | m | 待开始 | — | — |')
+  const text = lines.join('\n')
+  await writeFile(store.backlogPath, text)
+  const bad = await store.load()
+  assert.equal(bad.backlog.tasks.filter(t => t.id === 'T-001').length, 2, '构造出两个 T-001')
+  // 危害复现：按 ID 只命中第一条
+  assert.equal(bad.backlog.tasks.find(t => t.id === 'T-001').title, '甲')
+  // 写盘必须被拒，且点名是哪个 ID、出现在哪些优先级
+  const audit = auditBacklogText({ backlog: bad.backlog, text: renderBacklog(bad.backlog) })
+  assert.equal(audit.ok, false, '重复 ID 必须拒绝写入')
+  assert.equal(audit.code, 'DUPLICATE_TASK_ID')
+  assert.match(audit.message, /T-001/)
+  assert.match(audit.message, /P1 \/ P2/)
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** T-048：有利指向自己 / 池里不存在的 ID 不计权重，并在状态里提示。 */
+async function testDanglingBenefit() {
+  const mk = (id, note = '—') => ({ id, title: id, priority: 'P1', module: 'm', status: '待开始', deps: '—', note })
+  const backlog = {
+    tasks: [mk('T-001', '有利：T-999'), mk('T-002', '有利：T-002'), mk('T-003'), mk('T-004', '有利：T-003')],
+    decisions: [], blockers: [], tasksCounted: 4,
+  }
+  const counts = benefitCounts(backlog)
+  assert.equal(counts.get('T-999'), undefined, '指向不存在的不该计权重')
+  assert.equal(counts.get('T-002'), undefined, '指向自己的不该计权重')
+  assert.equal(counts.get('T-003'), 1, '正常指向仍要计数')
+  const dangling = danglingBenefits(backlog)
+  assert.deepEqual(dangling.map(d => [d.task, d.target, d.reason]), [
+    ['T-001', 'T-999', '池里没有这个 ID'],
+    ['T-002', 'T-002', '指向自己'],
+  ])
+  // 排序不受坏指向影响
+  assert.equal(nextTask(backlog, []).task.id, 'T-003')
+  // 状态里要提示（只提示，不改状态）
+  const report = buildStatusReport({ backlog: { ...backlog, bytes: 100, tasks: backlog.tasks, decisions: [], blockers: [] }, session: null, current: null, archived: new Set() })
+  assert.match(report, /⚠ 有利指向无效\*\*：2 处/)
 }
 
 async function testBacklogStore() {
@@ -4492,6 +4545,8 @@ async function main() {  const tests = [
     ['重复优先级分节：第二节的任务不被吞、写回合并成一份', testDuplicatePrioritySections],
     ['停机摘要带 backlog 体积告警：正常不报、超限必报', testLoopSummarySizeWarning],
     ['有利关系排序：同优先级内被引用多的先选中，同分稳定、不越级', testBenefitOrdering],
+    ['重复任务 ID 被拦下并点名：跨优先级重复时拒绝写盘', testDuplicateTaskIdRejected],
+    ['有利指向不存在或自己时不计数，状态里提示', testDanglingBenefit],
     ['原型链键查表只提示不判死：裸查表报，hasOwn/数组下标不报', testProtoLookupWarning],
     ['验收标准字面量必须落地：写错消息判失败，写对可过，命令/路径/无标记不介入', testAcceptanceLiteralConsistency],
     ['高风险区域 + 空 GATE 判验收失败，补 GATE 后同一交付可通过', testRiskyGateEmptyFails],
