@@ -1,10 +1,10 @@
-import { mkdtemp, writeFile, mkdir, readFile, readdir, rm, chmod, stat } from 'node:fs/promises'
+import { mkdtemp, writeFile, mkdir, readFile, readdir, rm, chmod, stat, utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert'
 import { access } from 'node:fs/promises'
-import { runProcess, gitText, shellQuote, cell, splitRow, writeText, readTailLines, mapLimit } from './lib/util.js'
+import { runProcess, gitText, shellQuote, cell, splitRow, writeText, readTailLines, mapLimit, withLock } from './lib/util.js'
 import { STATUS, renderBacklog, parseBacklog, auditBacklogText } from './lib/markdown.js'
 import { TaskStore, normalizeConfig } from './lib/store.js'
 import { PROMPT_SECTION } from './index.js'
@@ -420,6 +420,34 @@ async function testConcurrentClaim() {
   const again = await claimTask({ store, backlog: (await store.load()).backlog, task: (await store.load()).backlog.tasks[0], mode: 'auto', dirtyPaths: [], retryNote: '上次被打回：xx' })
   assert.ok(again?.nonce, '带 retryNote 的显式重派应放行')
   assert.notEqual(again.nonce, ok[0].value.nonce, '重派应轮换 nonce')
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** T-049：锁本身的语义——互斥、陈旧锁可接管、异常时释放。 */
+async function testWithLockSemantics() {
+  const dir = await mkdtemp(join(tmpdir(), 'locksem-'))
+  const order = []
+  await Promise.all([
+    withLock(join(dir, 'x'), async () => { order.push('A起'); await new Promise(r => setTimeout(r, 150)); order.push('A止') }),
+    withLock(join(dir, 'x'), async () => { order.push('B起'); order.push('B止') }),
+  ])
+  // 谁先抢到锁不确定，只断言「不交错」：同一段落必须连续。
+  assert.equal(order.length, 4, '两段都要跑完，实际：' + JSON.stringify(order))
+  assert.equal(order[0].slice(-1), '起', '第一个进入的必须是「起」：' + JSON.stringify(order))
+  assert.equal(order[1], order[0].replace('起', '止'), '同一段必须紧接着结束：' + JSON.stringify(order))
+  assert.equal(order[3], order[2].replace('起', '止'), '第二段同样：' + JSON.stringify(order))
+
+  // 持锁进程崩了不会跑 finally：陈旧锁必须能自动接管，否则任务池永久卡死。
+  const lockPath = join(dir, 'x.lock')
+  await mkdir(lockPath)
+  const old = new Date(Date.now() - 40_000)
+  await utimes(lockPath, old, old)
+  assert.equal(await withLock(join(dir, 'x'), async () => 'ok'), 'ok', '陈旧锁应被接管')
+  assert.equal(await pathExists(lockPath), false, '接管后要释放')
+
+  // fn 抛异常也必须释放，否则一次失败就把池子锁死。
+  await assert.rejects(() => withLock(join(dir, 'y'), async () => { throw new Error('boom') }), /boom/)
+  assert.equal(await pathExists(join(dir, 'y.lock')), false, '异常路径也要释放锁')
   await rm(dir, { recursive: true, force: true })
 }
 
@@ -4582,6 +4610,7 @@ async function main() {  const tests = [
     ['重复任务 ID 被拦下并点名：跨优先级重复时拒绝写盘', testDuplicateTaskIdRejected],
     ['有利指向不存在或自己时不计数，状态里提示', testDanglingBenefit],
     ['并发认领同一任务只有一个成功：另一个被拒且 current 的 nonce 属于成功者', testConcurrentClaim],
+    ['跨进程锁：临界区不交错、陈旧锁可接管、异常也释放', testWithLockSemantics],
     ['原型链键查表只提示不判死：裸查表报，hasOwn/数组下标不报', testProtoLookupWarning],
     ['验收标准字面量必须落地：写错消息判失败，写对可过，命令/路径/无标记不介入', testAcceptanceLiteralConsistency],
     ['高风险区域 + 空 GATE 判验收失败，补 GATE 后同一交付可通过', testRiskyGateEmptyFails],
