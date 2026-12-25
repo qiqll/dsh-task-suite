@@ -266,13 +266,15 @@ async function testNoOrphanOnReclaim() {
     /已有任务在「进行中」/,
     '在途任务未处理时应拒绝认领新任务',
   )
-  assert.equal(t1.status, '进行中', '第一个任务状态不该被动过')
-  assert.equal(t2.status, '待开始', '第二个任务不该被认领')
+  // 认领在锁内重新读盘，状态以磁盘为准，不能用调用方手里的旧对象判断。
+  const after = await store.load()
+  assert.equal(after.backlog.tasks.find(t => t.id === t1.id).status, '进行中', '第一个任务状态不该被动过')
+  assert.equal(after.backlog.tasks.find(t => t.id === t2.id).status, '待开始', '第二个任务不该被认领')
 
   // 显式声明并行才放行
-  const c = await claimTask({ store, backlog: data.backlog, task: t2, mode: 'manual', dirtyPaths: [], allowParallel: true })
+  const c = await claimTask({ store, backlog: after.backlog, task: after.backlog.tasks.find(t => t.id === t2.id), mode: 'manual', dirtyPaths: [], allowParallel: true })
   assert.ok(c?.nonce, 'allowParallel 应放行')
-  assert.equal(t2.status, '进行中')
+  assert.equal((await store.load()).backlog.tasks.find(t => t.id === t2.id).status, '进行中')
   await rm(dir, { recursive: true, force: true })
 }
 
@@ -387,6 +389,38 @@ async function testDanglingBenefit() {
   // 状态里要提示（只提示，不改状态）
   const report = buildStatusReport({ backlog: { ...backlog, bytes: 100, tasks: backlog.tasks, decisions: [], blockers: [] }, session: null, current: null, archived: new Set() })
   assert.match(report, /⚠ 有利指向无效\*\*：2 处/)
+}
+
+/** T-049：两个会话同时认领同一任务，只能有一个成功。 */
+async function testConcurrentClaim() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: 'A', priority: 'P1', module: 'm', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const t = (await store.load()).backlog.tasks[0]
+
+  // 并发认领：去掉锁的话两个都会成功，后者顶掉前者的 nonce。
+  const results = await Promise.allSettled([
+    claimTask({ store, backlog: (await store.load()).backlog, task: t, mode: 'auto', dirtyPaths: [] }),
+    claimTask({ store, backlog: (await store.load()).backlog, task: t, mode: 'auto', dirtyPaths: [] }),
+  ])
+  const ok = results.filter(r => r.status === 'fulfilled')
+  const rejected = results.filter(r => r.status === 'rejected')
+  assert.equal(ok.length, 1, `并发认领只该有一个成功，实际 ${ok.length} 个`)
+  assert.equal(rejected.length, 1, '另一个必须被拒')
+  assert.match(String(rejected[0].reason.message), /已经是「进行中」/, '拒绝理由要说清是并发认领')
+
+  // 成功的那个 nonce 必须就是 current 里的 nonce —— 否则它的交付会被 NONCE_MISMATCH 拒收。
+  const cur = await store.readCurrent()
+  assert.equal(cur.nonce, ok[0].value.nonce, 'current 的 nonce 应属于成功的那个会话')
+
+  // 合法重派（打回 / halt 恢复）带 retryNote，不受此限制。
+  const again = await claimTask({ store, backlog: (await store.load()).backlog, task: (await store.load()).backlog.tasks[0], mode: 'auto', dirtyPaths: [], retryNote: '上次被打回：xx' })
+  assert.ok(again?.nonce, '带 retryNote 的显式重派应放行')
+  assert.notEqual(again.nonce, ok[0].value.nonce, '重派应轮换 nonce')
+  await rm(dir, { recursive: true, force: true })
 }
 
 async function testBacklogStore() {
@@ -4547,6 +4581,7 @@ async function main() {  const tests = [
     ['有利关系排序：同优先级内被引用多的先选中，同分稳定、不越级', testBenefitOrdering],
     ['重复任务 ID 被拦下并点名：跨优先级重复时拒绝写盘', testDuplicateTaskIdRejected],
     ['有利指向不存在或自己时不计数，状态里提示', testDanglingBenefit],
+    ['并发认领同一任务只有一个成功：另一个被拒且 current 的 nonce 属于成功者', testConcurrentClaim],
     ['原型链键查表只提示不判死：裸查表报，hasOwn/数组下标不报', testProtoLookupWarning],
     ['验收标准字面量必须落地：写错消息判失败，写对可过，命令/路径/无标记不介入', testAcceptanceLiteralConsistency],
     ['高风险区域 + 空 GATE 判验收失败，补 GATE 后同一交付可通过', testRiskyGateEmptyFails],
