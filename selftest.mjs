@@ -451,6 +451,57 @@ async function testWithLockSemantics() {
   await rm(dir, { recursive: true, force: true })
 }
 
+/** T-050：并发验收同一份报告只能跑一次——否则门禁跑两遍、证据/run.log 双写、衍生任务撞 ID。 */
+async function testConcurrentAccept() {
+  const dir = await makeRepo()
+  // 用仓库外的计数文件看机器门禁到底跑了几遍（写在仓库内会弄脏工作区）。
+  const runsFile = join(tmpdir(), `acc-runs-${process.pid}-${Date.now()}.log`)
+  await writeFile(join(dir, 'tests/run.sh'), `#!/bin/bash\necho x >> ${runsFile}\necho "1 passed"\nexit 0\n`)
+  await sh(dir, 'git add -A && git commit -q -m "chore: count test runs"')
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: 'A 修复', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: (await store.load()).backlog, task: (await store.load()).backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  await writeFile(join(dir, 'fix.txt'), 'fixed\n')
+  const sha = await commit(dir, 'fix: T-001')
+  const report = reportBlock({
+    NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha,
+    COMMITS: sha, TEST_CMD: 'bash tests/run.sh',
+    TEST_RESULT: '基线 1 passed, 0 failed → 交付后 1 passed, 0 failed；既有失败：—',
+    TEST_CHANGES: '仅新增 1 个用例',
+    GATE: 'code-reviewer H×0 M×0；跳过 —',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）',
+    ASSUMPTIONS: '—', DECISION: '—', BLOCKER: '—',
+    DERIVED: ['[P2] 补充并发边界测试 | 涉及文件 tests/run.sh | 来源 review M1'],
+    BRIEF: '修好了。',
+  })
+  const cfg = { testTimeoutSec: 900, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  const results = await Promise.allSettled([
+    acceptReport({ store, reportText: report, rollback: false, config: cfg }),
+    acceptReport({ store, reportText: report, rollback: false, config: cfg }),
+  ])
+  const codes = results.map(r => r.status === 'fulfilled' ? r.value.code : 'THROW:' + r.reason.message)
+  assert.equal(codes.filter(c => c === 'ACCEPTED').length, 1, '只能有一个验收成功：' + codes)
+  assert.equal(codes.filter(c => c === 'ACCEPT_BUSY').length, 1, '另一个应被告知正在验收：' + codes)
+  // 机器门禁只跑一遍
+  const runs = (await readFile(runsFile, 'utf8')).trim().split('\n').filter(Boolean).length
+  assert.equal(runs, 1, '机器门禁只该跑一遍，实际 ' + runs + ' 次')
+  // run.log 只留一条 DONE
+  const runlog = await readFile(join(dir, '.dsh/tasks/auto/run.log'), 'utf8')
+  assert.equal((runlog.match(/DONE→待验证/g) || []).length, 1, 'run.log 只该有一条 DONE')
+  const after = await store.load()
+  assert.equal(after.backlog.tasks.filter(t => t.title.includes('并发边界')).length, 1, '派生任务只该有一条')
+  assert.equal(after.backlog.tasks.filter(t => t.status === '待验证').length, 1)
+  assert.equal(await store.readCurrent(), null)
+  // 顺序重放仍按原有语义丢弃（不是靠锁，而是 current 已清空）
+  const late = await acceptReport({ store, reportText: report, rollback: false, config: cfg })
+  assert.equal(late.code, 'NO_CURRENT')
+  await rm(runsFile, { force: true })
+  await rm(dir, { recursive: true, force: true })
+}
+
 async function testBacklogStore() {
   const dir = await makeRepo()
   const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
@@ -4611,6 +4662,7 @@ async function main() {  const tests = [
     ['有利指向不存在或自己时不计数，状态里提示', testDanglingBenefit],
     ['并发认领同一任务只有一个成功：另一个被拒且 current 的 nonce 属于成功者', testConcurrentClaim],
     ['跨进程锁：临界区不交错、陈旧锁可接管、异常也释放', testWithLockSemantics],
+    ['并发验收同一份报告只跑一遍：另一个被拒且只写一条证据', testConcurrentAccept],
     ['原型链键查表只提示不判死：裸查表报，hasOwn/数组下标不报', testProtoLookupWarning],
     ['验收标准字面量必须落地：写错消息判失败，写对可过，命令/路径/无标记不介入', testAcceptanceLiteralConsistency],
     ['高风险区域 + 空 GATE 判验收失败，补 GATE 后同一交付可通过', testRiskyGateEmptyFails],
