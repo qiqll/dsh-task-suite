@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert'
 import { access } from 'node:fs/promises'
-import { runProcess, gitText, shellQuote, cell, splitRow, writeText, readTailLines, mapLimit, withLock } from './lib/util.js'
+import { runProcess, gitText, shellQuote, cell, splitRow, writeText, readTailLines, mapLimit, withLock, tryLock } from './lib/util.js'
 import { STATUS, renderBacklog, parseBacklog, auditBacklogText } from './lib/markdown.js'
 import { TaskStore, normalizeConfig } from './lib/store.js'
 import { PROMPT_SECTION } from './index.js'
@@ -448,6 +448,14 @@ async function testWithLockSemantics() {
   // fn 抛异常也必须释放，否则一次失败就把池子锁死。
   await assert.rejects(() => withLock(join(dir, 'y'), async () => { throw new Error('boom') }), /boom/)
   assert.equal(await pathExists(join(dir, 'y.lock')), false, '异常路径也要释放锁')
+
+  // 心跳：临界区跑得比 staleMs 长（验收要跑测试），持有者还活着就不能被别人当陈旧锁抢走。
+  const release = await tryLock(join(dir, 'hb'), { staleMs: 40, heartbeatMs: 10 })
+  assert.ok(release, '应拿到锁')
+  await new Promise(r => setTimeout(r, 120))
+  assert.equal(await tryLock(join(dir, 'hb'), { staleMs: 40 }), null, '心跳刷新期间不该被接管')
+  await release()
+  assert.equal(await pathExists(join(dir, 'hb.lock')), false, '释放后锁目录要清掉')
   await rm(dir, { recursive: true, force: true })
 }
 
