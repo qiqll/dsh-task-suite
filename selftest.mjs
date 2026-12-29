@@ -459,6 +459,55 @@ async function testWithLockSemantics() {
   await rm(dir, { recursive: true, force: true })
 }
 
+/** T-051：成功交付必须把「无进展」计数清零，否则「连续」变成「累计」会误停机。 */
+async function testNoprogResetsOnSuccess() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const cfg = { testTimeoutSec: 900, maxDerivedPerParent: 3, maxDerivedDepth: 2 }
+  await store.writeSession({ active: true, run_started: Date.now(), max: 10, hours: 8, done: 0, noprog: 0 })
+
+  const deliver = async ({ title, fail }) => {
+    const data = await store.load()
+    addTasks(data.backlog, [{ title, priority: 'P1', module: 'm', acceptance: 'bash tests/run.sh' }])
+    await store.saveBacklog(data.backlog)
+    const t = (await store.load()).backlog.tasks.find(x => x.status === '待开始')
+    const claim = await claimTask({ store, backlog: (await store.load()).backlog, task: t, mode: 'auto', dirtyPaths: [] })
+    await writeFile(join(dir, 'tests/run.sh'), `#!/bin/bash\necho "1 ${fail ? 'failed' : 'passed'}"\nexit ${fail ? 1 : 0}\n`)
+    await sh(dir, 'chmod +x tests/run.sh')
+    const sha = await commit(dir, `chore: ${t.id}`)
+    const res = await acceptReport({
+      store, config: cfg, rollback: false,
+      reportText: reportBlock({
+        NONCE: claim.nonce, RESULT: 'DONE', TASK: t.id, START_SHA: claim.startSha, COMMITS: sha,
+        TEST_CMD: 'bash tests/run.sh',
+        TEST_RESULT: fail
+          ? '基线 1 passed, 0 failed → 交付后 0 passed, 1 failed；既有失败：—'
+          : '基线 1 passed, 0 failed → 交付后 1 passed, 0 failed；既有失败：—',
+        TEST_CHANGES: '无', GATE: 'code-reviewer H×0 M×0；跳过 —',
+        ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—', DECISION: '—', BLOCKER: '—',
+        DERIVED: '—', BRIEF: 'x',
+      }),
+    })
+    const s = await store.readSession()
+    // 让下一个任务能被挑到：把已处理的状态挪出「待开始」。
+    const d2 = await store.load()
+    for (const x of d2.backlog.tasks) if (x.status === '待开始' && x.id !== t.id) continue
+    for (const x of d2.backlog.tasks) if (['待验证', '待决策', '阻塞', '打回'].includes(x.status)) x.status = '已完成'
+    await store.saveBacklog(d2.backlog)
+    return { noprog: s.noprog, done: s.done, code: res.code }
+  }
+
+  assert.equal((await deliver({ title: '任务1', fail: true })).noprog, 1, '失败计一次无进展')
+  // 中间成功一次：必须清零，否则「连续」就是假的。
+  const ok = await deliver({ title: '任务2', fail: false })
+  assert.equal(ok.noprog, 0, '成功交付后无进展计数必须归零，实际 ' + ok.noprog)
+  // 再失败：重新从 1 开始，而不是接着涨到 2。
+  const again = await deliver({ title: '任务3', fail: true })
+  assert.equal(again.noprog, 1, '成功过之后再失败应从 1 重新计，实际 ' + again.noprog)
+  await rm(dir, { recursive: true, force: true })
+}
+
 /** T-050：并发验收同一份报告只能跑一次——否则门禁跑两遍、证据/run.log 双写、衍生任务撞 ID。 */
 async function testConcurrentAccept() {
   const dir = await makeRepo()
@@ -4671,6 +4720,7 @@ async function main() {  const tests = [
     ['并发认领同一任务只有一个成功：另一个被拒且 current 的 nonce 属于成功者', testConcurrentClaim],
     ['跨进程锁：临界区不交错、陈旧锁可接管、异常也释放', testWithLockSemantics],
     ['并发验收同一份报告只跑一遍：另一个被拒且只写一条证据', testConcurrentAccept],
+    ['成功交付后无进展计数归零：失败-成功-失败应回到 1 而不是 2', testNoprogResetsOnSuccess],
     ['原型链键查表只提示不判死：裸查表报，hasOwn/数组下标不报', testProtoLookupWarning],
     ['验收标准字面量必须落地：写错消息判失败，写对可过，命令/路径/无标记不介入', testAcceptanceLiteralConsistency],
     ['高风险区域 + 空 GATE 判验收失败，补 GATE 后同一交付可通过', testRiskyGateEmptyFails],
