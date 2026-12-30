@@ -453,9 +453,44 @@ async function testWithLockSemantics() {
   const release = await tryLock(join(dir, 'hb'), { staleMs: 40, heartbeatMs: 10 })
   assert.ok(release, '应拿到锁')
   await new Promise(r => setTimeout(r, 120))
-  assert.equal(await tryLock(join(dir, 'hb'), { staleMs: 40 }), null, '心跳刷新期间不该被接管')
+  // 拿不到锁时返回「占用信息」而不是 null：调用方要能告诉用户还要等多久。
+  const busy = await tryLock(join(dir, 'hb'), { staleMs: 40 })
+  assert.equal(busy?.busy, true, '心跳刷新期间不该被接管')
+  assert.ok(busy.remainMs > 0 && busy.remainMs <= 40_000, '要给出剩余等待时长，实际 ' + busy.remainMs)
   await release()
   assert.equal(await pathExists(join(dir, 'hb.lock')), false, '释放后锁目录要清掉')
+  await rm(dir, { recursive: true, force: true })
+}
+
+/** T-052：验收占用提示要说清「还要等多久」和「崩了会自动过期」。 */
+async function testAcceptBusyMessage() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: 'A', priority: 'P1', module: 'm', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const t = (await store.load()).backlog.tasks[0]
+  const claim = await claimTask({ store, backlog: (await store.load()).backlog, task: t, mode: 'auto', dirtyPaths: [] })
+  const report = reportBlock({
+    NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha, COMMITS: claim.startSha,
+    TEST_CMD: 'bash tests/run.sh', TEST_RESULT: '基线 1 passed, 0 failed → 交付后 1 passed, 0 failed；既有失败：—',
+    TEST_CHANGES: '无', GATE: 'code-reviewer H×0 M×0；跳过 —',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）', ASSUMPTIONS: '—', DECISION: '—', BLOCKER: '—',
+    DERIVED: '—', BRIEF: 'x',
+  })
+  // 模拟「上一个进程验收时崩了」：留一把新锁。
+  await mkdir(join(dir, '.dsh/tasks/auto/accept.lock'), { recursive: true })
+  const busy = await acceptReport({ store, reportText: report, rollback: false, config: { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 } })
+  assert.equal(busy.code, 'ACCEPT_BUSY')
+  // 只说「等它完成即可」会让人无限等：必须给出剩余秒数，并说明过期后可直接重试。
+  assert.match(busy.text, /最多再 \d+ 秒自动过期/, '要给出剩余等待时长：' + busy.text)
+  assert.match(busy.text, /到期后直接重试/, '要说明过期后可自行接管：' + busy.text)
+  // 陈旧锁（超过 staleMs）应能直接接管，不被这条提示挡住。
+  const old = new Date(Date.now() - 90_000)
+  await utimes(join(dir, '.dsh/tasks/auto/accept.lock'), old, old)
+  const ok = await acceptReport({ store, reportText: report, rollback: false, config: { testTimeoutSec: 60, maxDerivedPerParent: 3, maxDerivedDepth: 2 } })
+  assert.notEqual(ok.code, 'ACCEPT_BUSY', '陈旧锁应被接管，实际 ' + ok.code)
   await rm(dir, { recursive: true, force: true })
 }
 
@@ -4721,6 +4756,7 @@ async function main() {  const tests = [
     ['跨进程锁：临界区不交错、陈旧锁可接管、异常也释放', testWithLockSemantics],
     ['并发验收同一份报告只跑一遍：另一个被拒且只写一条证据', testConcurrentAccept],
     ['成功交付后无进展计数归零：失败-成功-失败应回到 1 而不是 2', testNoprogResetsOnSuccess],
+    ['验收占用提示带剩余时长，陈旧锁可接管', testAcceptBusyMessage],
     ['原型链键查表只提示不判死：裸查表报，hasOwn/数组下标不报', testProtoLookupWarning],
     ['验收标准字面量必须落地：写错消息判失败，写对可过，命令/路径/无标记不介入', testAcceptanceLiteralConsistency],
     ['高风险区域 + 空 GATE 判验收失败，补 GATE 后同一交付可通过', testRiskyGateEmptyFails],
