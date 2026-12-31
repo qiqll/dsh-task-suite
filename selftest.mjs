@@ -462,6 +462,45 @@ async function testWithLockSemantics() {
   await rm(dir, { recursive: true, force: true })
 }
 
+/** 一条消息里有多个报告块时，取口令匹配的那块（模板/示例在前不该把真报告挤掉）。 */
+async function testReportBlockSelection() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: 'A 修复', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: (await store.load()).backlog, task: (await store.load()).backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  await writeFile(join(dir, 'fix.txt'), 'fixed\n')
+  const sha = await commit(dir, 'fix: T-001')
+  const real = reportBlock({
+    NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha,
+    COMMITS: sha, TEST_CMD: 'bash tests/run.sh',
+    TEST_RESULT: '基线 1 passed, 0 failed → 交付后 1 passed, 0 failed；既有失败：—',
+    TEST_CHANGES: '无', GATE: 'code-reviewer H×0 M×0；跳过 —',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）',
+    ASSUMPTIONS: '—', DECISION: '—', BLOCKER: '—', DERIVED: '—', BRIEF: '做完了。',
+  })
+  // worker 先引用了一遍模板（口令不同），再给出真报告。
+  const template = real.replace(claim.nonce, 'deadbeef')
+  const r = await acceptReport({ store, reportText: template + '\n\n' + real, rollback: false, config: { testTimeoutSec: 900, maxDerivedPerParent: 3, maxDerivedDepth: 2 } })
+  assert.equal(r.code, 'ACCEPTED', '应选中口令匹配的真报告，实际 ' + r.code + ' ' + String(r.text || '').slice(0, 80))
+  assert.notEqual(r.result, 'FAILED', '不该因为模板在前被当成失败')
+  // 只有模板（口令不匹配）时仍按原语义拒绝，且说明有几个块。
+  await rm(dir, { recursive: true, force: true })
+  const dir2 = await makeRepo()
+  const store2 = new TaskStore(dir2, { stateDir: '.dsh/tasks' })
+  await store2.init()
+  const data2 = await store2.load()
+  addTasks(data2.backlog, [{ title: 'B 修复', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh' }])
+  await store2.saveBacklog(data2.backlog)
+  const c2 = await claimTask({ store: store2, backlog: (await store2.load()).backlog, task: (await store2.load()).backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  const bad = real.replace(claim.nonce, 'deadbeef').replace(claim.startSha, c2.startSha)
+  const miss = await acceptReport({ store: store2, reportText: bad, rollback: false, config: { testTimeoutSec: 900, maxDerivedPerParent: 3, maxDerivedDepth: 2 } })
+  assert.equal(miss.code, 'NONCE_MISMATCH')
+  await rm(dir2, { recursive: true, force: true })
+}
+
 /** T-053：worker 报 DONE 但机器验收判失败，rollback=true 也必须真的回滚。 */
 async function testMachineFailureRollback() {
   const dir = await makeRepo()
@@ -4795,6 +4834,7 @@ async function main() {  const tests = [
     ['成功交付后无进展计数归零：失败-成功-失败应回到 1 而不是 2', testNoprogResetsOnSuccess],
     ['验收占用提示带剩余时长，陈旧锁可接管', testAcceptBusyMessage],
     ['机器验收失败也按 rollback 回滚（HEAD 回 START_SHA、留存 ref）', testMachineFailureRollback],
+    ['多报告块取口令匹配的一块（模板在前不挤掉真报告）', testReportBlockSelection],
     ['原型链键查表只提示不判死：裸查表报，hasOwn/数组下标不报', testProtoLookupWarning],
     ['验收标准字面量必须落地：写错消息判失败，写对可过，命令/路径/无标记不介入', testAcceptanceLiteralConsistency],
     ['高风险区域 + 空 GATE 判验收失败，补 GATE 后同一交付可通过', testRiskyGateEmptyFails],
