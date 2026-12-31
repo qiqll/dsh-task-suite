@@ -47,7 +47,7 @@ worker 因 API 错误 / 连接重置 / 限流等平台原因停下、没交报�
 
 ## 5. 失败回滚
 
-`task_accept ... rollback=true` 时才回滚，且只在验收失败路径上发生：
+`task_accept ... rollback=true` 时才回滚，且只在验收失败路径上发生（worker 自报失败、以及 worker 报 DONE 但机器验收判失败，两条都算）：
 
 - git 模式：先把当前 HEAD 存进 `refs/task-failed/<任务 ID>-<失败次数>`，再 `git reset --keep <START_SHA>`；区间里有非本任务提交时不回滚，改为挂「待决策」等人工。
 - 文件快照模式：恢复开工快照，恢复前的现场备份在 `auto/rollback/`。

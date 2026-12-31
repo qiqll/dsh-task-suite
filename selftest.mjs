@@ -462,6 +462,43 @@ async function testWithLockSemantics() {
   await rm(dir, { recursive: true, force: true })
 }
 
+/** T-053：worker 报 DONE 但机器验收判失败，rollback=true 也必须真的回滚。 */
+async function testMachineFailureRollback() {
+  const dir = await makeRepo()
+  const store = new TaskStore(dir, { stateDir: '.dsh/tasks' })
+  await store.init()
+  const data = await store.load()
+  addTasks(data.backlog, [{ title: 'A 修复', priority: 'P1', module: 'core', acceptance: 'bash tests/run.sh' }])
+  await store.saveBacklog(data.backlog)
+  const claim = await claimTask({ store, backlog: (await store.load()).backlog, task: (await store.load()).backlog.tasks[0], mode: 'manual', dirtyPaths: [] })
+  // 交付：业务文件改了、测试被弄红。
+  await writeFile(join(dir, 'fix.txt'), 'broken\n')
+  await writeFile(join(dir, 'tests/run.sh'), '#!/bin/bash\necho "1 failed"\nexit 1\n')
+  await sh(dir, 'chmod +x tests/run.sh')
+  const sha = await commit(dir, 'feat: T-001')
+  const report = reportBlock({
+    NONCE: claim.nonce, RESULT: 'DONE', TASK: 'T-001', START_SHA: claim.startSha,
+    COMMITS: sha, TEST_CMD: 'bash tests/run.sh',
+    TEST_RESULT: '基线 1 passed, 0 failed → 交付后 0 passed, 1 failed；既有失败：—',
+    TEST_CHANGES: '无',
+    GATE: 'code-reviewer H×0 M×0；跳过 —',
+    ACCEPTANCE: 'bash tests/run.sh（来源：backlog）',
+    ASSUMPTIONS: '—', DECISION: '—', BLOCKER: '—',
+    DERIVED: '—', BRIEF: '做完了。',
+  })
+  const r = await acceptReport({ store, reportText: report, rollback: true, config: { testTimeoutSec: 900, maxDerivedPerParent: 3, maxDerivedDepth: 2 } })
+  assert.equal(r.code, 'ACCEPTED')
+  assert.ok(r.status === '待开始' || r.status === '阻塞', '机器验收失败应回到待开始/阻塞，实际 ' + r.status)
+  // 关键：rollbackInfo 要说清真的回滚了，且 HEAD 回到 START_SHA。
+  assert.match(String(r.rollbackInfo || ''), /已回滚到/, '机器验收失败也要回滚：' + JSON.stringify(r.rollbackInfo))
+  const head = (await sh(dir, 'git rev-parse HEAD')).stdout.trim()
+  assert.equal(head, claim.startSha, 'HEAD 应回到 START_SHA，实际 ' + head.slice(0, 7))
+  assert.equal(await pathExists(join(dir, 'fix.txt')), false, '交付新增的 fix.txt 应被回滚删除')
+  const refs = (await sh(dir, 'git for-each-ref refs/task-failed/ --format="%(refname)"')).stdout
+  assert.match(refs, /refs\/task-failed\/T-001-1/, '回滚前应把原 HEAD 存在 refs/task-failed/T-001-1')
+  await rm(dir, { recursive: true, force: true })
+}
+
 /** T-052：验收占用提示要说清「还要等多久」和「崩了会自动过期」。 */
 async function testAcceptBusyMessage() {
   const dir = await makeRepo()
@@ -4757,6 +4794,7 @@ async function main() {  const tests = [
     ['并发验收同一份报告只跑一遍：另一个被拒且只写一条证据', testConcurrentAccept],
     ['成功交付后无进展计数归零：失败-成功-失败应回到 1 而不是 2', testNoprogResetsOnSuccess],
     ['验收占用提示带剩余时长，陈旧锁可接管', testAcceptBusyMessage],
+    ['机器验收失败也按 rollback 回滚（HEAD 回 START_SHA、留存 ref）', testMachineFailureRollback],
     ['原型链键查表只提示不判死：裸查表报，hasOwn/数组下标不报', testProtoLookupWarning],
     ['验收标准字面量必须落地：写错消息判失败，写对可过，命令/路径/无标记不介入', testAcceptanceLiteralConsistency],
     ['高风险区域 + 空 GATE 判验收失败，补 GATE 后同一交付可通过', testRiskyGateEmptyFails],
