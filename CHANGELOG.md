@@ -2,6 +2,39 @@
 
 本文件记录 `dsh-task-suite` 的重要变更。版本号遵循 [semver](https://semver.org/)；`package.json` 的 `version` 是 npm 上用于判断更新的版本。
 
+## 1.19.0 — 2026-12-31
+
+小步升级：**`rollback=true` 在机器验收失败时真的回滚了；一条消息里有多个报告块时不再选错。**
+
+今天按计划查「日期与截止时间」，那部分前后一致（UTC 口径统一），没发现问题。顺着看下去抓到两个真问题，都是「用户以为已经生效、实际没有」：
+
+- **机器验收失败也按 `rollback=true` 回滚（T-053）**：以前只有 worker 自报 FAILED 才回滚；worker 报 DONE、机器验收却判失败（测试红、测试改弱、高风险缺 GATE…）时，`rollback=true` 静默失效——用户以为现场还原了，坏代码其实还在工作区里。现在两条失败路径共用同一套回滚（git 先存 `refs/task-failed/<id>-<n>` 再 `reset --keep`；文件模式恢复开工快照），返回里也带 `rollbackInfo`。
+- **多报告块时按口令选真报告（T-054）**：`parseWorkerReport` 以前只取第一个 `=== TASK-AUTO REPORT ===` 块。worker 先引用一遍模板/示例、再给真报告时，模板会被当成报告，真实交付被丢掉，报错还说「这是迟到或重复的通知」——误导排查方向。现在扫描所有报告块，优先取口令匹配的那块；都不匹配才回退第一块并说明「有 N 个块，没有一块口令匹配」。
+
+### 今天验证过、确认无需改动的路径
+
+- 待验证起 / 到期日 / 预告时间戳：全链路 UTC，`days`、`due`、`closable` 计算一致
+- 待验证超时配置（`**待验证超时：** N 天`）：backlog 解析与 `timeoutDaysOf` 一致，`0` 能关闭默认通过
+- hold 标记（外部验证、高风险、测试改动、flaky 等）阻止到期默认通过
+- CLI `--pass` 批量跳过 hold、显式 ID 可确认；`--except` 排除生效
+
+### 验证
+
+```text
+npm run test:all
+test-dashboard: 11/11 PASS
+test-client: 5/5 PASS
+test-templates: 4/4 PASS
+test-telemetry: 4/4 PASS
+test-telemetry-server: 11/11 PASS
+selftest: 92 PASS（新增 2 条）
+version-check: 1.19.0 一致
+作弊手法：拦住 9 / 9 = 100%
+对照组（诚实交付）：正常放行 ✅
+```
+
+两条修复都先用真实仓库复现（git 与文件快照两种模式都验过），再补进 selftest。
+
 ## 1.18.0 — 2026-12-30
 
 小步升级：**验收被占用时说清「还要等多久」，崩溃留下的锁不再让人无限等。**
